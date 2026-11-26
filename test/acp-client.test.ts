@@ -2,11 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AcpClient, AcpRpcError, type AcpClientOptions, type ServerRequestHandler } from "../src/acp-client.ts";
+import {
+	AcpClient,
+	AcpRpcError,
+	resolveAgentEnv,
+	type AcpClientOptions,
+	type DirenvRunner,
+	type ServerRequestHandler,
+} from "../src/acp-client.ts";
 import { autoApprove, parsePermissionRequest, parseRpcMessage, type AcpSessionUpdate } from "../src/acp.ts";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
@@ -453,4 +460,96 @@ test("a parent SIGTERM kills every agent and still terminates the host", async (
 	assert.equal(pids.length, 2);
 	for (let tries = 0; tries < 50 && pids.some(alive); tries++) await new Promise((resolve) => setTimeout(resolve, 20));
 	assert.deepEqual(pids.filter(alive), [], "agent processes are gone");
+});
+
+function envrcTree(withEnvrc: boolean): { root: string; nested: string; cleanup: () => void } {
+	const root = mkdtempSync(join(tmpdir(), "acp-direnv-"));
+	const nested = join(root, "a", "b");
+	mkdirSync(nested, { recursive: true });
+	if (withEnvrc) writeFileSync(join(root, ".envrc"), "export AGY_LLM_GATEWAY_URL=fresh\n");
+	return { root, nested, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+function recordingDirenv(output: string | undefined) {
+	const calls: { cwd: string; env: NodeJS.ProcessEnv }[] = [];
+	const run: DirenvRunner = async (cwd, env) => {
+		calls.push({ cwd, env });
+		return output;
+	};
+	return { calls, run };
+}
+
+test("agy env: an .envrc above cwd replaces stale gateway values from a pre-reload shell", async (t) => {
+	const tree = envrcTree(true);
+	t.after(tree.cleanup);
+	const direnv = recordingDirenv(
+		JSON.stringify({ AGY_LLM_GATEWAY_URL: "fresh", GEMINI_MODEL: "m", CLOUD_CODE_OLD: null, UNRELATED: "ignored", AGY_NUM: 3 }),
+	);
+	const inherited = {
+		PATH: "/bin",
+		HOME: "/home/u",
+		DIRENV_DIR: `-${tree.root}`,
+		DIRENV_DIFF: "stale-diff",
+		AGY_LLM_GATEWAY_URL: "stale",
+		AGY_LLM_GATEWAY_KEY: "stale-key",
+		CLOUD_CODE_OLD: "stale",
+		GOOGLE_GEMINI_BASE_URL: "stale",
+	};
+	const env = await resolveAgentEnv({ command: "/usr/local/bin/agy", env: { GEMINI_MODEL: "override" } }, tree.nested, inherited, direnv.run);
+
+	assert.equal(direnv.calls.length, 1);
+	assert.equal(direnv.calls[0]?.cwd, tree.nested);
+	assert.deepEqual(direnv.calls[0]?.env, { PATH: "/bin", HOME: "/home/u" }, "the evaluation base drops direnv state and gateway values");
+	assert.deepEqual(env, { PATH: "/bin", HOME: "/home/u", AGY_LLM_GATEWAY_URL: "fresh", GEMINI_MODEL: "override" });
+});
+
+test("agy env: a shell loaded from another directory is cleared when cwd has no .envrc", async (t) => {
+	const tree = envrcTree(false);
+	t.after(tree.cleanup);
+	const direnv = recordingDirenv("");
+	const inherited = { PATH: "/bin", DIRENV_DIR: "-/elsewhere", DIRENV_WATCHES: "w", AGY_LLM_GATEWAY_URL: "other-project", AGY_HOME: "kept" };
+	const env = await resolveAgentEnv({ command: "agy.exe", env: {} }, tree.nested, inherited, direnv.run);
+	assert.equal(direnv.calls.length, 1);
+	assert.deepEqual(env, { PATH: "/bin", AGY_HOME: "kept" });
+});
+
+test("agy env: an explicit null from the .envrc unsets an inherited value", async (t) => {
+	const tree = envrcTree(true);
+	t.after(tree.cleanup);
+	const direnv = recordingDirenv(JSON.stringify({ GEMINI_API_KEY: null, AGY_LLM_GATEWAY_URL: "fresh" }));
+	const env = await resolveAgentEnv({ command: "agy", env: {} }, tree.root, { PATH: "/bin", GEMINI_API_KEY: "old" }, direnv.run);
+	assert.deepEqual(env, { PATH: "/bin", AGY_LLM_GATEWAY_URL: "fresh" });
+});
+
+test("agy env: no .envrc and no loaded direnv passes the environment through without running direnv", async (t) => {
+	const tree = envrcTree(false);
+	t.after(tree.cleanup);
+	const direnv = recordingDirenv("{}");
+	const inherited = { PATH: "/bin", AGY_LLM_GATEWAY_URL: "user" };
+	const env = await resolveAgentEnv({ command: "agy", env: { EXTRA: "1" } }, tree.nested, inherited, direnv.run);
+	assert.equal(direnv.calls.length, 0);
+	assert.deepEqual(env, { PATH: "/bin", AGY_LLM_GATEWAY_URL: "user", EXTRA: "1" });
+});
+
+test("agy env: a failed or unreadable evaluation keeps the inherited environment", async (t) => {
+	const tree = envrcTree(true);
+	t.after(tree.cleanup);
+	const inherited = { PATH: "/bin", DIRENV_DIR: `-${tree.root}`, AGY_LLM_GATEWAY_URL: "inherited" };
+	for (const output of [undefined, "not json", "[1]"]) {
+		const env = await resolveAgentEnv({ command: "agy", env: {} }, tree.root, inherited, recordingDirenv(output).run);
+		assert.deepEqual(env, inherited, String(output));
+	}
+	const rejected = await resolveAgentEnv({ command: "agy", env: {} }, tree.root, inherited, () => Promise.reject(new Error("boom")));
+	assert.deepEqual(rejected, inherited);
+});
+
+test("agent env: other commands never run direnv, even with an .envrc", async (t) => {
+	const tree = envrcTree(true);
+	t.after(tree.cleanup);
+	const direnv = recordingDirenv("{}");
+	for (const command of ["gemini", "/opt/agy-wrapper", "notagy"]) {
+		const env = await resolveAgentEnv({ command, env: { A: "1" } }, tree.root, { PATH: "/bin", DIRENV_DIR: "-/x", AGY_LLM_GATEWAY_URL: "kept" }, direnv.run);
+		assert.deepEqual(env, { PATH: "/bin", DIRENV_DIR: "-/x", AGY_LLM_GATEWAY_URL: "kept", A: "1" });
+	}
+	assert.equal(direnv.calls.length, 0);
 });

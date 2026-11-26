@@ -27,6 +27,10 @@
  *     FAKE_DEFAULT_MODEL=<id>  the model new sessions start on (default "fast")
  *     FAKE_THOUGHT_CATEGORY=<c>  category of the reasoning option (default "thought_level")
  *     FAKE_SETTING_DELAY=<ms>  applies and answers each session/set_config_option after <ms>
+ *     FAKE_MODEL_THOUGHTS=<json>  {"<model id>": ["<level>", ...] | null, ...}: offers exactly these
+ *                   models, each with its own reasoning levels (null: no reasoning option)
+ *     FAKE_FAIL_MODEL=<id>  rejects switching to that model
+ *     FAKE_SETTINGS_LOG=<file>  appends "<configId>=<value>" per session/set_config_option
  *   - "/context"    (whole prompt) answers like an agent slash command
  *   - FAKE_PROTOCOL=n answers initialize with protocol version n
  *   - FAKE_AUTH=1   session/new fails with auth_required until `authenticate`
@@ -79,6 +83,7 @@
 
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
 
 if (process.env.FAKE_ORPHAN) {
 	const script = `process.on("SIGTERM", () => {}); require("node:fs").writeFileSync(${JSON.stringify(process.env.FAKE_ORPHAN)}, String(process.pid)); setInterval(() => {}, 1000);`;
@@ -106,28 +111,40 @@ const update = (sessionId, sessionUpdate) =>
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const MODELS = process.env.FAKE_MODELS;
+/** FAKE_MODEL_THOUGHTS: each model's reasoning levels (null: none). */
+const MODEL_THOUGHTS = process.env.FAKE_MODEL_THOUGHTS ? JSON.parse(process.env.FAKE_MODEL_THOUGHTS) : undefined;
 const settings = { model: process.env.FAKE_DEFAULT_MODEL ?? "fast", thought: "medium" };
-const configOptions = () => [
-	{
-		id: "model",
-		name: "Model",
-		category: "model",
-		type: "select",
-		currentValue: settings.model,
-		options: [
-			{ group: "main", name: "Main", options: [{ value: "fast", name: "Fast" }] },
-			{ value: "smart", name: "Smart", description: "Slow but clever" },
-		],
-	},
-	{
-		id: "effort",
-		name: "Reasoning",
-		category: process.env.FAKE_THOUGHT_CATEGORY ?? "thought_level",
-		type: "select",
-		currentValue: settings.thought,
-		options: ["none", "low", "medium", "high"].map((value) => ({ value, name: value })),
-	},
-];
+const thoughtLevels = () => (MODEL_THOUGHTS ? MODEL_THOUGHTS[settings.model] : ["none", "low", "medium", "high"]);
+const configOptions = () => {
+	const levels = thoughtLevels();
+	return [
+		{
+			id: "model",
+			name: "Model",
+			category: "model",
+			type: "select",
+			currentValue: settings.model,
+			options: MODEL_THOUGHTS
+				? Object.keys(MODEL_THOUGHTS).map((value) => ({ value, name: value[0].toUpperCase() + value.slice(1) }))
+				: [
+						{ group: "main", name: "Main", options: [{ value: "fast", name: "Fast" }] },
+						{ value: "smart", name: "Smart", description: "Slow but clever" },
+					],
+		},
+		...(levels
+			? [
+					{
+						id: "effort",
+						name: "Reasoning",
+						category: process.env.FAKE_THOUGHT_CATEGORY ?? "thought_level",
+						type: "select",
+						currentValue: levels.includes(settings.thought) ? settings.thought : levels[0],
+						options: levels.map((value) => ({ value, name: value })),
+					},
+				]
+			: []),
+	];
+};
 const sessionExtras = () =>
 	MODELS === "config"
 		? { configOptions: configOptions() }
@@ -596,6 +613,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 				break;
 			}
 			const { id } = message;
+			if (process.env.FAKE_SETTINGS_LOG) appendFileSync(process.env.FAKE_SETTINGS_LOG, `${configId}=${value}\n`);
+			if (configId === "model" && value === process.env.FAKE_FAIL_MODEL) {
+				replyError(id, -32603, `fake failure switching to ${value}`);
+				break;
+			}
 			const apply = () => {
 				settings[configId === "model" ? "model" : "thought"] = value;
 				reply(id, { configOptions: configOptions() });

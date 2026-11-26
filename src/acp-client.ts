@@ -10,8 +10,10 @@
  * Nothing here is agent-specific: any command that speaks ACP v1 works.
  */
 
-import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
 import {
 	ACP_AUTH_REQUIRED,
@@ -193,6 +195,79 @@ interface Drain {
 	requestId: RpcId;
 	/** True once the prompt answered, false when the cancel grace ran out first. */
 	settled: Promise<boolean>;
+}
+
+/** How long `direnv export json` may take before the agent starts with the inherited environment. */
+const DIRENV_TIMEOUT_MS = 2_000;
+/** Inherited variables that a shell's direnv may have set from another (or an older) `.envrc`. */
+const STALE_DIRENV_VARS = /^(DIRENV_|AGY_LLM_GATEWAY_|GOOGLE_GEMINI_|CLOUD_CODE_)/;
+/** The variables taken from the `.envrc` evaluation; anything else it sets is left out. */
+const AGY_DIRENV_VARS = /^(AGY_|GOOGLE_GEMINI_|GEMINI_|CLOUD_CODE_)/;
+
+/** Runs `direnv export json` in `cwd`; its stdout, or undefined when it failed or is not installed. */
+export type DirenvRunner = (cwd: string, env: NodeJS.ProcessEnv) => Promise<string | undefined>;
+
+const runDirenv: DirenvRunner = (cwd, env) =>
+	new Promise((resolve) => {
+		execFile("direnv", ["export", "json"], { cwd, env, timeout: DIRENV_TIMEOUT_MS, windowsHide: true }, (error, stdout) =>
+			resolve(error ? undefined : stdout),
+		);
+	});
+
+/** The directory of the nearest `.envrc` at or above `cwd`. */
+function findEnvrcDir(cwd: string): string | undefined {
+	for (let dir = resolvePath(cwd); ; dir = dirname(dir)) {
+		if (existsSync(join(dir, ".envrc"))) return dir;
+		if (dirname(dir) === dir) return undefined;
+	}
+}
+
+const isAgyCommand = (command: string): boolean => basename(command).replace(/\.(exe|cmd|bat)$/i, "") === "agy";
+
+/**
+ * The environment an agent is spawned with: Pi's own, then the agent's configured `env`.
+ *
+ * For `agy`, the gateway settings come from the project's `.envrc` rather than from Pi's shell: a shell
+ * started before the `.envrc` changed, or in another project, holds stale values. When an `.envrc` is at or
+ * above `cwd`, or the shell's direnv loaded another directory, `direnv export json` is evaluated from a base
+ * without the shell's direnv state, and its `AGY_*`, `GOOGLE_GEMINI_*`, `GEMINI_*` and `CLOUD_CODE_*`
+ * values replace the inherited ones (`null` unsets one). When the shell's direnv was loaded (`DIRENV_DIR`),
+ * its state and inherited gateway values are dropped too, as they may be stale. A failed evaluation (direnv missing, `.envrc` not allowed, timeout)
+ * keeps the inherited environment unchanged.
+ */
+export async function resolveAgentEnv(
+	agent: Pick<AcpAgentConfig, "command" | "env">,
+	cwd: string,
+	inherited: NodeJS.ProcessEnv = process.env,
+	direnv: DirenvRunner = runDirenv,
+): Promise<NodeJS.ProcessEnv> {
+	const passthrough = { ...inherited, ...agent.env };
+	if (!isAgyCommand(agent.command)) return passthrough;
+	const envrcDir = findEnvrcDir(cwd);
+	const loadedDir = inherited.DIRENV_DIR?.replace(/^-/, "") || undefined;
+	if (envrcDir === undefined && loadedDir === undefined) return passthrough;
+
+	const base: NodeJS.ProcessEnv = {};
+	for (const [name, value] of Object.entries(inherited)) if (!STALE_DIRENV_VARS.test(name)) base[name] = value;
+	const output = await direnv(cwd, base).catch(() => undefined);
+	if (output === undefined) return passthrough;
+	let exported: unknown = {};
+	if (output.trim() !== "") {
+		try {
+			exported = JSON.parse(output);
+		} catch {
+			return passthrough;
+		}
+	}
+	if (!isRecord(exported)) return passthrough;
+	// WHY: without a loaded direnv the inherited values are the user's own exports, not stale ones.
+	const env = loadedDir === undefined ? { ...inherited } : { ...base };
+	for (const [name, value] of Object.entries(exported)) {
+		if (!AGY_DIRENV_VARS.test(name)) continue;
+		if (value === null) delete env[name];
+		else if (typeof value === "string") env[name] = value;
+	}
+	return { ...env, ...agent.env };
 }
 
 const abortError = (): Error => new Error("Request was aborted");
@@ -634,7 +709,9 @@ export class AcpClient {
 	}
 
 	private async handshake(): Promise<AcpAgentInfo> {
-		const conn = this.connect();
+		const env = await resolveAgentEnv(this.options.agent, this.cwd);
+		if (this.disposed) throw new Error("AcpClient was disposed");
+		const conn = this.connect(env);
 		try {
 			const result = await this.request(
 				"initialize",
@@ -662,11 +739,11 @@ export class AcpClient {
 		}
 	}
 
-	private connect(): Connection {
+	private connect(env: NodeJS.ProcessEnv): Connection {
 		const { agent } = this.options;
 		const proc = spawn(agent.command, agent.args, {
 			cwd: this.cwd,
-			env: { ...process.env, ...agent.env },
+			env,
 			// Own process group, so the whole tree can be killed at once.
 			detached: !IS_WINDOWS,
 		});
