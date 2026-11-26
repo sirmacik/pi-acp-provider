@@ -208,7 +208,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		// A cancelled turn must answer every pending permission request with `cancelled`.
 		if (signal?.aborted) return { outcome: { outcome: "cancelled" } };
 		// WHY: a summary needs no tools and Pi shows none of an isolated session's calls, so nothing there is
-		// granted (adr-002); this is the only guard for agents without `ownToolsOffMeta` (Codex).
+		// granted (fail closed); this is the only guard for agents without `ownToolsOffMeta` (Codex).
 		if (isolated) return { outcome: autoReject(request) };
 		// Pi's own tools pass Pi's approval when Pi runs them, so the agent's check is redundant.
 		if (isPiToolPermission(agent, client, sessionId, params)) return { outcome: autoApprove(request) };
@@ -255,7 +255,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 
 	/**
 	 * `session/new` params for an isolated request: no Pi tools, and the agent's own tools off whenever it has
-	 * a switch for them, whatever `piTools` says, because a summary needs no tools (adr-002: fail closed).
+	 * a switch for them, whatever `piTools` says, because a summary needs no tools (fail closed).
 	 * WARN: agents without `ownToolsOffMeta` (Codex) get the bare params isolated sessions always had, without
 	 * `sessionMeta`, and keep their built-in tools; ACP has no generic switch. Their permission requests are
 	 * still rejected in `answerServerRequest`, but a tool the agent runs without asking is not stopped.

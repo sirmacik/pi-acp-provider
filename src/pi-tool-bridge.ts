@@ -46,7 +46,7 @@ export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatc
 		[...lives.values()].find((turn) => turn.acp === client && turn.sessionId === sessionId && isCurrent(turn));
 
 	/**
-	 * Whether a permission request is for a call of Pi's own tool, judged by structure only (adr-001): it
+	 * Whether a permission request is for a call of Pi's own tool, judged by structure only (fail closed): it
 	 * comes from the main client on the live turn's session, which holds a bound MCP nonce, and names a
 	 * tool call the agent reported and has not reported finished; every structured identity of the request
 	 * and of the call's reports names one and the same tool Pi serves.
@@ -94,7 +94,7 @@ export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatc
 	 * Pi's MCP server for `agent`'s next session, started on first use; null when the agent does not take
 	 * Pi's tools, or when the server cannot start and the agent may go on with its own (`piTools: "both"`).
 	 * A failed start is retried on the next turn.
-	 * WARN: a `piTools: "pi"` agent throws instead (adr-002): its own tools are switched off in favour of
+	 * WARN: a `piTools: "pi"` agent throws instead (fail closed): its own tools are switched off in favour of
 	 * Pi's, and starting it without them would fall back to built-ins Pi neither approves nor shows.
 	 */
 	async function mcpServer(agent: AcpAgentConfig): Promise<PiMcpServer | null> {
