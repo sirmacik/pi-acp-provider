@@ -100,6 +100,8 @@ export interface AcpProviderOptions {
 	nativeTools?: () => boolean;
 	/** How long a cancelled prompt gets to answer before its ACP session is replaced (default 5 s). */
 	cancelGraceMs?: number;
+	/** The persisted catalogue, listed from registration instead of after Pi's first model refresh. */
+	storedModels?: readonly Model<Api>[] | undefined;
 }
 
 export interface AcpProviderHandle {
