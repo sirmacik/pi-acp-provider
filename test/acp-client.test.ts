@@ -196,22 +196,36 @@ test("a new session that fails after a drain timeout restarts the agent", async 
 	assert.equal(result.kind, "finished");
 });
 
-test("a replacement session that fails after its caller aborted still restarts the agent", async () => {
+/** Resolves once `condition` holds, checking every 10 ms; fails after `ms`. */
+async function until(condition: () => boolean, what: string, ms = 5000): Promise<void> {
+	for (let waited = 0; !condition(); waited += 10) {
+		if (waited >= ms) assert.fail(`timed out after ${ms}ms waiting for ${what}`);
+		await sleep(10);
+	}
+}
+
+test("a replacement session that fails after its caller aborted still restarts the agent", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	let restarting = false;
 	const client = makeClient({
-		agent: { env: { FAKE_IGNORE_CANCEL: "1", FAKE_FAIL_SESSION_N: "2", FAKE_FAIL_SESSION_DELAY: "500" } },
+		agent: { env: { FAKE_IGNORE_CANCEL: "1", FAKE_FAIL_SESSION_N: "2", FAKE_FAIL_SESSION_GATE: "1", FAKE_GATE_DIR: gateDir } },
 		cancelGraceMs: 200,
+		log: (message) => {
+			if (message.includes("new session after a drain timeout failed")) restarting = true;
+		},
 	});
-	const firstPid = (await client.ensureReady()).name;
+	const firstAgent = (await client.ensureReady()).name;
 	await cancelSlowPrompt(client);
 	const controller = new AbortController();
 	const waiting = client.ensureSession({ signal: controller.signal });
-	// After the 200 ms drain timeout, while the replacement session/new is still pending.
-	await sleep(350);
+	await until(() => existsSync(join(gateDir, "session-new-failing")), "the replacement session/new after the drain timeout");
 	controller.abort();
 	await assert.rejects(waiting, /aborted/);
-	await sleep(400);
+	writeFileSync(join(gateDir, "fail-session"), "");
+	await until(() => restarting, "the client to restart the agent with no caller left");
 	await client.ensureSession();
-	assert.notEqual(client.info?.name, firstPid, "the failed replacement restarted the agent");
+	assert.notEqual(client.info?.name, firstAgent, "the failed replacement restarted the agent");
 });
 
 test("a cancel that drains in time breaks the drain-timeout streak", async () => {

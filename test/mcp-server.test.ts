@@ -316,13 +316,21 @@ test("http MCP aborts only the calls of the POST whose client went away", { time
 	const other = rawPost(endpoint.url, headers, callWith(7, {}));
 	await calls.startedCount(3);
 	batch.disconnect();
-	await new Promise((resolve) => setTimeout(resolve, 50));
-	assert.ok(calls.started[1]!.signal.aborted, "the gone POST's pending call");
+	await abortOf(calls.started[1]!.signal, "the gone POST's pending call");
+	// WHY: a response's close aborts all of its calls in one go, so another POST's call would be aborted by now.
 	assert.equal(calls.started[2]!.signal.aborted, false, "another POST's call that reuses a finished id");
 	other.disconnect();
-	await new Promise((resolve) => setTimeout(resolve, 50));
-	assert.ok(calls.started[2]!.signal.aborted);
+	await abortOf(calls.started[2]!.signal, "the other POST's call once its client went away");
 });
+
+/** Resolves when `signal` aborts; fails after `ms`. */
+function abortOf(signal: AbortSignal, what: string, ms = 2000): Promise<void> {
+	if (signal.aborted) return Promise.resolve();
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error(`${what} was not aborted within ${ms}ms`)), ms);
+		signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
+	});
+}
 
 test("http MCP answers 400 to a malformed agent path and keeps serving", async () => {
 	const server = await startServer();

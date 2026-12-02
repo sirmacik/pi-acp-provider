@@ -1210,8 +1210,22 @@ test("a prompt prepared before the agent restarted is not sent into another conv
 	assert.doesNotMatch(messageText(after.message), /ECHO held/);
 });
 
-test("a replacement's model is applied after a superseded request's settings change lands", async () => {
-	const handle = makeProvider([fakeAgent({ env: { FAKE_MODELS: "config", FAKE_SETTING_DELAY: "300" } })]);
+/** Resolves once `condition` holds, checking every 10 ms; fails after `ms`. */
+async function until(condition: () => boolean, what: string, ms = 5000): Promise<void> {
+	for (let waited = 0; !condition(); waited += 10) {
+		if (waited >= ms) assert.fail(`timed out after ${ms}ms waiting for ${what}`);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
+test("a replacement's model is applied after a superseded request's settings change lands", async (t) => {
+	const received = settingsLogPath();
+	const applied = settingsLogPath();
+	t.after(received.cleanup);
+	t.after(applied.cleanup);
+	const handle = makeProvider([
+		fakeAgent({ env: { FAKE_MODELS: "config", FAKE_SETTING_DELAY: "300", FAKE_SETTINGS_LOG: received.path, FAKE_SETTINGS_APPLIED_LOG: applied.path } }),
+	]);
 	await handle.provider.refreshModels?.(storeContext().context);
 	const smart = handle.provider.getModels().find((candidate) => candidate.id === "fake/smart");
 	assert.ok(smart);
@@ -1221,15 +1235,21 @@ test("a replacement's model is applied after a superseded request's settings cha
 	assert.ok(warm?.type === "done");
 	assert.match(messageText(warm.message), /\[model=fast /);
 	messages.push(warm.message, { role: "user", content: [{ type: "text", text: "SLOW again" }], timestamp: Date.now() + 1 });
+	// WHY: discovery already switched its own session to smart, so only lines logged from here on count.
+	const receivedBefore = received.read().length;
+	const appliedBefore = applied.read().length;
 	const superseded = collect(handle.provider.streamSimple(smart, normalizeContext({ messages }), { sessionId: "conv" }));
-	await new Promise((resolve) => setTimeout(resolve, 100));
+	await until(() => received.read().slice(receivedBefore).includes("model=smart"), "the superseded request's model change to reach the agent");
 	// WHY: the fake reads its model when a prompt starts, so the replacement's prompt waits until the
-	// superseded change (sent at about 0 ms, answered at 300 ms) has landed.
+	// superseded change has landed; a replacement that skipped its own change would then run on smart.
 	const replacement = (
 		await collect(
 			handle.provider.streamSimple(bare, normalizeContext({ messages }), {
 				sessionId: "conv",
-				onPayload: () => new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 400)),
+				onPayload: async () => {
+					await until(() => applied.read().slice(appliedBefore).includes("model=smart"), "the superseded model change to land");
+					return undefined;
+				},
 			}),
 		)
 	).at(-1);
