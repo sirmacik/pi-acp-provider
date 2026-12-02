@@ -18,6 +18,8 @@
  *   - "DIFF"        first reports an edit tool call with a diff
  *   - "TWOTOOLS"    reports two pending tool calls "o1" and "o2", completes o2 ("b-out") before o1
  *                   ("a-out"), then replies "both done"
+ *   - "SECRETINPUT" gives tool call "t1" a rawInput holding a bearer token, a cookie header, a token= query,
+ *                   a Digest Authorization header with escaped quotes and an API_KEY env value
  *   - "HOLD"        holds tool call "t1" in progress until the file FAKE_GATE_DIR/release exists
  *                   (up to 10s; past that the reply starts "HOLD-TIMEOUT"), then goes on as usual
  *   - "UNFINISHED"  reports tool call "u1" in progress with output "building...", and after 200ms
@@ -593,7 +595,20 @@ async function handlePrompt(message) {
 
 	const steps = [
 		{ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Considering the request... " } },
-		{ sessionUpdate: "tool_call", toolCallId: "t1", title: "grep for secrets", kind: "search", status: "pending" },
+		{
+			sessionUpdate: "tool_call",
+			toolCallId: "t1",
+			title: "grep for secrets",
+			kind: "search",
+			status: "pending",
+			...(text.includes("SECRETINPUT") ? {
+						rawInput: {
+							command: "curl -H 'Authorization: Bearer sk-live-123' -H 'Cookie: session=cookie-321; theme=dark' 'https://api.test/v1?token=tok-456'",
+							retry: 'curl -H "Authorization: Digest username=\\"me\\", nonce=\\"nonce-654\\", response=\\"resp-987\\"" https://api.test/v1',
+							env: { API_KEY: "key-789", HOME: "/home/me" },
+						},
+					} : {}),
+		},
 		{ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "in_progress" },
 		{
 			sessionUpdate: "tool_call_update",

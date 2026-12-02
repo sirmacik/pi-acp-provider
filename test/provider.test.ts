@@ -16,8 +16,11 @@ import type {
 } from "@earendil-works/pi-ai";
 import { createAcpProvider, type AcpProviderOptions, type AcpProviderHandle } from "../src/provider.ts";
 import { AGENT_PRESETS, type AcpAgentConfig } from "../src/config.ts";
-import { createAcpToolDefinition, toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
+import { createAcpToolDefinition, redactSecrets, toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
 import { emptyToolContent, parseSessionUpdate } from "../src/acp.ts";
+import { LiveTurn, createTurnLifecycle } from "../src/live-turn.ts";
+import { PendingSteers } from "../src/session-sync.ts";
+import type { AcpClient } from "../src/acp-client.ts";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -1364,4 +1367,60 @@ test("an onPayload hook that names another session fails the request without sen
 	const after = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
 	assert.ok(after?.type === "done");
 	assert.match(messageText(after.message), /Hello world #1$/, "only conv-a's own prompts reached the agent");
+});
+
+test("native tools: credentials in an agent tool's input are not saved in the tool call's arguments", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "SECRETINPUT go");
+	const first = finals[0];
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	const saved = JSON.stringify(first.message);
+	for (const secret of ["sk-live-123", "cookie-321", "theme=dark", "tok-456", "nonce-654", "resp-987", "key-789"]) {
+		assert.doesNotMatch(saved, new RegExp(secret), `${secret} is saved`);
+	}
+	assert.deepEqual((results[0]?.args as { input: unknown }).input, {
+		command: "curl -H 'Authorization: [redacted]' -H 'Cookie: [redacted]' 'https://api.test/v1?token=[redacted]'",
+		retry: 'curl -H "Authorization: [redacted]" https://api.test/v1',
+		env: { API_KEY: "[redacted]", HOME: "/home/me" },
+	});
+});
+
+test("native tools: a credential header's whole value is redacted, on its own line or quoted in a command", () => {
+	assert.equal(
+		redactSecrets("GET / HTTP/1.1\nCookie: a=1; b=2\nProxy-Authorization: Basic abc def\nX-Api-Key: k 1\nHost: example.test"),
+		"GET / HTTP/1.1\nCookie: [redacted]\nProxy-Authorization: [redacted]\nX-Api-Key: [redacted]\nHost: example.test",
+	);
+	assert.equal(redactSecrets(`curl -b x -H "Set-Cookie: id=9; Path=/" -o out`), `curl -b x -H "Set-Cookie: [redacted]" -o out`);
+});
+
+test("native tools: a tool call's repeated identities are kept once", () => {
+	const { dispatch } = createTurnLifecycle({
+		lives: new Map(),
+		claims: new Map(),
+		pendingSteers: new PendingSteers(),
+		syncOf: () => undefined,
+		reportedWindows: new Map(),
+		log: undefined,
+	});
+	const turn = new LiveTurn({
+		key: "fake\u0000",
+		agent: fakeAgent(),
+		modelId: "fake",
+		acp: {} as AcpClient,
+		sessionId: "s",
+		instance: undefined,
+		controller: new AbortController(),
+		native: true,
+		steering: false,
+		onRawUpdate: undefined,
+	});
+	for (const sessionUpdate of ["tool_call", "tool_call_update", "tool_call_update", "tool_call_update"]) {
+		const update = parseSessionUpdate({ update: { sessionUpdate, toolCallId: "t", name: "Bash", _meta: { claudeCode: { toolName: "Bash" } }, status: "in_progress" } });
+		assert.ok(update);
+		dispatch(turn, update);
+	}
+	const other = parseSessionUpdate({ update: { sessionUpdate: "tool_call_update", toolCallId: "t", name: "Shell" } });
+	assert.ok(other);
+	dispatch(turn, other);
+	assert.deepEqual(turn.tools.get("t")?.identities, ["Bash", "Shell"]);
 });

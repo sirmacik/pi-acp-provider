@@ -7,12 +7,16 @@
  * agent's final report of the call and returns it, and then calls the provider
  * again, which continues the same ACP turn. The tool hides its own declaration
  * (`prepareLoadout`), so no model is ever offered it.
+ *
+ * WHY: a row Pi waits on is ended early, with the agent's report so far, when the agent calls one of
+ * Pi's own tools meanwhile: Pi can only run that call once the row returns, and the agent waits on it.
+ * Later reports of the call are not shown; the stored result says it was still running.
  */
 
 import { generateDiffString, renderDiff, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import type { AcpToolContent, AcpToolDiff, AcpToolLocation, ToolCallStatus } from "./acp.ts";
+import { isFinalStatus, type AcpToolContent, type AcpToolDiff, type AcpToolLocation, type ToolCallStatus } from "./acp.ts";
 
 export const ACP_TOOL_NAME = "acp_tool";
 
@@ -30,6 +34,8 @@ export type AcpToolDetails = {
 	diffs: { path: string; diff: string; created: boolean }[];
 	output: string;
 	terminals: string[];
+	/** The row was ended before the agent finished the call, so Pi could run one of its own tools. */
+	handedOff?: true;
 };
 
 /** What the agent last reported about one call. */
@@ -37,6 +43,8 @@ export interface AcpToolState {
 	status: ToolCallStatus | undefined;
 	content: AcpToolContent;
 	rawOutput: unknown;
+	/** Set when the row was ended early for a Pi tool call (see the header). */
+	handedOff?: boolean;
 }
 
 /** Resolves a mirrored call: its final state once the agent reports one, streaming partial states before. */
@@ -50,12 +58,41 @@ const MAX_INPUT_CHARS = 4000;
 const MAX_OUTPUT_CHARS = 64_000;
 const COLLAPSED_LINES = 12;
 
-/** `rawInput` for the transcript, dropped when too large to be worth keeping. */
+const REDACTED = "[redacted]";
+/** Keys whose values are credentials, whatever their shape. */
+const SECRET_KEY = /(?:pass(?:word|wd|phrase)|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credentials?|authori[sz]ation|cookie|session[-_]?id)$|^(?:auth|pass)$/i;
+/** Headers whose whole value is a credential. */
+const SECRET_HEADER = String.raw`(?:proxy-)?authorization|(?:set-)?cookie|x-api-key|api-key|x-auth-token`;
+/** Credentials written inline: auth headers, and `key=value` or `key: value` pairs with a secret-looking key. */
+const SECRET_TEXT = [
+	// WHY: a header's value runs to the quote that opened it (shell `-H 'Cookie: a=1; b=2'`), escaped quotes
+	// included, or else to the end of the line, so multi-part values (Digest parameters, cookie lists) go whole.
+	new RegExp(String.raw`((["'])(?:${SECRET_HEADER})\s*:\s*)(?:\\.|(?!\2)[^\\\r\n])*`, "gi"),
+	new RegExp(String.raw`((?<![\w'"-])(?:${SECRET_HEADER})\s*:\s*)(?!\[redacted\])[^\r\n]*`, "gi"),
+	/\b((?:proxy-)?authorization\s*=\s*["']?)[^\s"'&;,]+/gi,
+	/\b(bearer\s+)[A-Za-z0-9._~+/=-]+/gi,
+	/([\w-]*(?:pass(?:word|wd)|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credentials?)\s*[=:]\s*["']?)[^\s"'&;,]+/gi,
+	/(\/\/[^/\s:@]+:)[^@\s/]+(?=@)/g,
+];
+
+/** `text` with inline credentials replaced. */
+export function redactSecrets(text: string): string {
+	return SECRET_TEXT.reduce((redacted, pattern) => redacted.replace(pattern, (_match, kept: string) => `${kept}${REDACTED}`), text);
+}
+
+/**
+ * `rawInput` for the transcript: likely credentials redacted, dropped when too large to be worth keeping.
+ * WHY: Pi saves tool-call arguments in its session file, and agent tool inputs (shell commands, env)
+ * often carry tokens; the row only needs the input to show it expanded.
+ */
 export function compactInput(rawInput: unknown): unknown {
 	if (rawInput === undefined) return undefined;
 	try {
-		const json = JSON.stringify(rawInput);
-		return json !== undefined && json.length <= MAX_INPUT_CHARS ? rawInput : undefined;
+		const json = JSON.stringify(rawInput, (key, value: unknown) => {
+			if (key && SECRET_KEY.test(key) && value !== null && value !== undefined && value !== "") return REDACTED;
+			return typeof value === "string" ? redactSecrets(value) : value;
+		});
+		return json !== undefined && json.length <= MAX_INPUT_CHARS ? JSON.parse(json) : undefined;
 	} catch {
 		return undefined;
 	}
@@ -88,20 +125,25 @@ function toDetailDiff(diff: AcpToolDiff): AcpToolDetails["diffs"][number] {
 /** The tool result Pi stores: text for any model that later reads the transcript, details for the renderers. */
 export function toToolResult(state: AcpToolState, partial = false) {
 	const output = cap(state.content.text.join("\n") || rawOutputText(state.rawOutput));
+	const stillRunning = !partial && state.handedOff === true && !isFinalStatus(state.status);
 	const details: AcpToolDetails = {
 		status: state.status ?? "unknown",
 		diffs: state.content.diffs.map(toDetailDiff),
 		output,
 		terminals: state.content.terminals,
+		...(stillRunning ? { handedOff: true as const } : {}),
 	};
 	const lines = [
 		...state.content.diffs.map((diff) => `${diff.oldText === null ? "created" : "edited"} ${diff.path}`),
 		...(output ? [output] : []),
+		...(stillRunning ? [HANDED_OFF_NOTE] : []),
 	];
 	const failed = !partial && state.status === "failed";
 	const text = lines.join("\n") || (failed ? "The agent reported this tool call as failed." : "Done.");
 	return { content: [{ type: "text" as const, text }], details, ...(failed ? { isError: true } : {}) };
 }
+
+const HANDED_OFF_NOTE = "[The agent was still running this tool call when Pi took over to run one of its own tools; this is its output so far.]";
 
 type Theme = Parameters<NonNullable<ToolDefinition["renderCall"]>>[1];
 
@@ -144,6 +186,7 @@ export function createAcpToolDefinition(awaitTool: AwaitTool) {
 			}
 			if (details.output) parts.push(theme.fg("toolOutput", clip(details.output.trimEnd(), expanded, theme)));
 			if (!isPartial && details.status === "failed" && parts.length === 0) parts.push(theme.fg("error", "failed"));
+			if (!isPartial && details.handedOff) parts.push(theme.fg("muted", "(still running when Pi took over)"));
 			return new Text(parts.join("\n"), 0, 0);
 		},
 	};

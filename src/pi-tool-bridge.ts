@@ -229,6 +229,7 @@ export function createPiToolBridge({ lives, claims, isCurrent, syncOf, wiringOf,
 		for (const entry of turn.tools.values()) {
 			if (entry.waiters.size === 0) continue;
 			if (entry.piOwned) entry.state = { ...entry.state, status: "completed", content: { ...emptyToolContent(), text: [`Handed to Pi as ${call.name}.`] } };
+			else entry.state.handedOff = true;
 			notifyWaiters(entry, true);
 		}
 		const id = `pi_${randomUUID()}`;

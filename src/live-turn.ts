@@ -260,7 +260,10 @@ export function createTurnLifecycle({ lives, claims, pendingSteers, syncOf, repo
 			if (event.content) entry.state.content = event.content;
 			if (event.rawOutput !== undefined) entry.state.rawOutput = event.rawOutput;
 			if (event.rawInput !== undefined) entry.rawInput = event.rawInput;
-			entry.identities.push(...event.toolIdentities);
+			for (const identity of event.toolIdentities) {
+				const text = JSON.stringify(identity);
+				if (!entry.identities.some((known) => JSON.stringify(known) === text)) entry.identities.push(identity);
+			}
 			if (!entry.mirrored && piToolRef(event.toolName, entry.title)) entry.piOwned = true;
 			if (!entry.args) {
 				const input = compactInput(event.rawInput);
@@ -395,7 +398,7 @@ export function createTurnLifecycle({ lives, claims, pendingSteers, syncOf, repo
 		}
 		if (turn.outcome || isFinalStatus(entry.state.status)) return Promise.resolve(entry.state);
 		// A Pi tool call already waits behind this row; end the row so Pi gets to it.
-		if (turn.buffer.some((event) => event.type === "pi_tool_call")) return Promise.resolve(entry.state);
+		if (turn.buffer.some((event) => event.type === "pi_tool_call")) return Promise.resolve({ ...entry.state, handedOff: true });
 		return new Promise((resolve, reject) => {
 			const waiter: ToolWaiter = {
 				resolve: (state) => {

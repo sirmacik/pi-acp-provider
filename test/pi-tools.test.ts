@@ -483,6 +483,36 @@ test("an unrelated native row with {} input is not taken for a Pi tool call with
 	assert.fail("the turn did not end");
 });
 
+test("a native row ended early so Pi can run its tool call says the agent was still running it", async () => {
+	const handle = makeProvider([agent()], { nativeTools: () => true });
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"} OVERLAP')];
+	const rows: ReturnType<typeof toToolResult>[] = [];
+	for (let index = 0; index < 5; index++) {
+		const message = await step(handle, messages);
+		messages.push(message);
+		if (message.stopReason !== "toolUse") {
+			assert.match(textOf(message), /RESULT<<<echoed hi>>>/);
+			assert.equal(rows.length, 1);
+			assert.equal(rows[0]?.details.status, "pending");
+			assert.equal(rows[0]?.details.handedOff, true);
+			assert.match(rows[0]?.content[0]?.text ?? "", /still running this tool call when Pi took over/);
+			assert.equal(rows[0]?.isError, undefined);
+			return;
+		}
+		for (const block of message.content) {
+			if (block.type !== "toolCall") continue;
+			if (block.name === "acp_tool") {
+				const row = toToolResult(await handle.awaitTool(block.id, undefined, () => {}));
+				rows.push(row);
+				messages.push({ role: "toolResult", toolCallId: block.id, toolName: block.name, content: row.content, isError: false, timestamp: ++clock } as Message);
+			} else {
+				messages.push({ role: "toolResult", toolCallId: block.id, toolName: block.name, content: [{ type: "text", text: "echoed hi" }], isError: false, timestamp: ++clock } as Message);
+			}
+		}
+	}
+	assert.fail("the turn did not end");
+});
+
 test("a Pi-looking permission request without a reported, pending tool call goes to the policy", async () => {
 	const asked: string[] = [];
 	const handle = recordingProvider({ FAKE_PERMISSION_TITLE: "Read pi/notes.md", FAKE_PERMISSION_NAME: "mcp__pi__echo" }, asked, { piTools: "both" });
