@@ -16,7 +16,8 @@ import type {
 } from "@earendil-works/pi-ai";
 import { createAcpProvider, type AcpProviderOptions, type AcpProviderHandle } from "../src/provider.ts";
 import { AGENT_PRESETS, type AcpAgentConfig } from "../src/config.ts";
-import { toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
+import { createAcpToolDefinition, toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
+import { emptyToolContent, parseSessionUpdate } from "../src/acp.ts";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -960,6 +961,55 @@ test("native tools: an edit returns a display diff", async () => {
 	assert.equal(edit.details.diffs[0]?.path, "/tmp/notes.txt");
 	assert.match(edit.details.diffs[0]?.diff ?? "", /-.*two/);
 	assert.match(edit.details.diffs[0]?.diff ?? "", /\+.*TWO/);
+});
+
+test("native tools: object rawOutput without content text renders as JSON", () => {
+	const result = toToolResult({ status: "completed", content: emptyToolContent(), rawOutput: { matches: 3, files: ["a.ts"] } });
+	assert.deepEqual(JSON.parse(result.details.output), { matches: 3, files: ["a.ts"] });
+	assert.equal(result.content[0]?.text, result.details.output);
+	const legacy = toToolResult({ status: "completed", content: emptyToolContent(), rawOutput: { output: "plain" } });
+	assert.equal(legacy.details.output, "plain");
+});
+
+test("native tools: a location line that is not a positive integer is dropped and the path kept", () => {
+	const update = parseSessionUpdate({
+		sessionId: "s",
+		update: {
+			sessionUpdate: "tool_call",
+			toolCallId: "t1",
+			locations: [
+				{ path: "/a", line: 0 },
+				{ path: "/b", line: -3 },
+				{ path: "/c", line: 1.5 },
+				{ path: "/d", line: "4" },
+				{ path: "/e", line: 7 },
+			],
+		},
+	});
+	assert.ok(update?.type === "tool_call");
+	assert.deepEqual(update.locations, [
+		{ path: "/a", line: undefined },
+		{ path: "/b", line: undefined },
+		{ path: "/c", line: undefined },
+		{ path: "/d", line: undefined },
+		{ path: "/e", line: 7 },
+	]);
+});
+
+test("native tools: an expanded row whose input cannot be serialized still renders", () => {
+	const definition = createAcpToolDefinition(() => Promise.reject(new Error("unused")));
+	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+	const cyclic: Record<string, unknown> = {};
+	cyclic.self = cyclic;
+	type RenderCall = NonNullable<typeof definition.renderCall>;
+	const render = (input: unknown) =>
+		definition.renderCall!(
+			{ agent: "fake", title: "run", input },
+			theme as unknown as Parameters<RenderCall>[1],
+			{ expanded: true } as unknown as Parameters<RenderCall>[2],
+		);
+	assert.doesNotThrow(() => render(cyclic));
+	assert.doesNotThrow(() => render(10n));
 });
 
 test("native tools: aborting while Pi waits on a mirrored call aborts the turn", async () => {

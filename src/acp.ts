@@ -195,11 +195,11 @@ function parseToolContent(content: unknown): AcpToolContent | undefined {
 
 function parseLocations(locations: unknown): AcpToolLocation[] | undefined {
 	if (!Array.isArray(locations)) return undefined;
-	return locations.flatMap((location): AcpToolLocation[] =>
-		isRecord(location) && typeof location.path === "string"
-			? [{ path: location.path, line: typeof location.line === "number" ? location.line : undefined }]
-			: [],
-	);
+	return locations.flatMap((location): AcpToolLocation[] => {
+		if (!isRecord(location) || typeof location.path !== "string") return [];
+		const line = location.line;
+		return [{ path: location.path, line: typeof line === "number" && Number.isInteger(line) && line > 0 ? line : undefined }];
+	});
 }
 
 function claudeToolName(meta: unknown): string | undefined {

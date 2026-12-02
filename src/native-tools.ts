@@ -65,7 +65,16 @@ function rawOutputText(rawOutput: unknown): string {
 	if (rawOutput === undefined || rawOutput === null) return "";
 	if (typeof rawOutput === "string") return rawOutput;
 	if (typeof rawOutput === "object" && "output" in rawOutput && typeof rawOutput.output === "string") return rawOutput.output;
-	return "";
+	return jsonText(rawOutput) ?? "";
+}
+
+/** WHY: tool input and output are whatever the agent sent; a cycle or BigInt must not break the row. */
+function jsonText(value: unknown): string | undefined {
+	try {
+		return JSON.stringify(value, null, 2);
+	} catch {
+		return undefined;
+	}
 }
 
 function cap(text: string): string {
@@ -121,9 +130,8 @@ export function createAcpToolDefinition(awaitTool: AwaitTool) {
 			const paths = (args.locations ?? []).map((location) => (location.line ? `${location.path}:${location.line}` : location.path));
 			const shownPaths = paths.filter((path) => !args.title?.includes(path));
 			if (shownPaths.length > 0) text += ` ${theme.fg("muted", shownPaths.join(", "))}`;
-			if (context.expanded && args.input !== undefined) {
-				text += `\n${theme.fg("muted", JSON.stringify(args.input, null, 2))}`;
-			}
+			const input = context.expanded && args.input !== undefined ? jsonText(args.input) : undefined;
+			if (input !== undefined) text += `\n${theme.fg("muted", input)}`;
 			return new Text(text, 0, 0);
 		},
 		renderResult(result, { expanded, isPartial }, theme) {
