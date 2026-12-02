@@ -1033,6 +1033,72 @@ test("top-level combinators are flattened for MCP, with the constraint in the de
 	assert.deepEqual(toMcpTool(echoTool)?.inputSchema, { type: "object", properties: { text: { type: "string" } }, required: ["text"] });
 });
 
+test("root flattening copies a branch's property schemas whole, combinators inside them included", () => {
+	const nested = { anyOf: [{ type: "string" }, { type: "number" }] };
+	const { schema } = flattenRootCombinators({
+		type: "object",
+		anyOf: [{ properties: { target: nested }, required: ["target"] }, { properties: { query: { type: "string" } } }],
+	});
+	assert.deepEqual(schema.properties, { target: nested, query: { type: "string" } });
+});
+
+test("root flattening drops combinators and other keywords set on a branch itself", () => {
+	const { schema, note } = flattenRootCombinators({
+		type: "object",
+		anyOf: [
+			{ properties: { target: { type: "string" } }, required: ["target"] },
+			{
+				properties: { query: { type: "string" }, a: { type: "string" }, b: { type: "string" } },
+				required: ["query"],
+				oneOf: [{ required: ["a"] }, { required: ["b"] }],
+				additionalProperties: false,
+			},
+		],
+	});
+	assert.deepEqual(schema, {
+		type: "object",
+		properties: { target: { type: "string" }, query: { type: "string" }, a: { type: "string" }, b: { type: "string" } },
+	});
+	assert.equal(note, "Input constraint: provide parameters for at least one of: (target) or (query).", "the branch's oneOf is not described either");
+});
+
+test("root flattening keeps allOf requirements in the served schema; anyOf and oneOf ones only in the description", () => {
+	const allOf = [
+		{ properties: { a: { type: "string" } }, required: ["a"] },
+		{ properties: { b: { type: "string" } }, required: ["b"] },
+	];
+	const only = flattenRootCombinators({ type: "object", properties: { mode: { type: "string" } }, required: ["mode"], allOf });
+	assert.deepEqual(only.schema.required, ["mode", "a", "b"]);
+	assert.equal(only.note, "Input constraint: all listed parameters apply together.");
+
+	const mixed = flattenRootCombinators({
+		type: "object",
+		allOf,
+		oneOf: [
+			{ properties: { path: { type: "string" } }, required: ["path"] },
+			{ properties: { url: { type: "string" } }, required: ["url"] },
+		],
+	});
+	assert.deepEqual(mixed.schema.required, ["a", "b"]);
+	assert.equal(mixed.note, "Input constraint: provide parameters for exactly one of: (path) or (url).");
+});
+
+test("root flattening keeps the root, then the first branch's, definition of a conflicting property", () => {
+	const { schema } = flattenRootCombinators({
+		type: "object",
+		properties: { mode: { type: "string", enum: ["fast"] } },
+		oneOf: [
+			{ properties: { mode: { type: "number" }, path: { type: "string" } } },
+			{ properties: { path: { type: "integer" }, url: { type: "string" } } },
+		],
+	});
+	assert.deepEqual(schema.properties, {
+		mode: { type: "string", enum: ["fast"] },
+		path: { type: "string" },
+		url: { type: "string" },
+	});
+});
+
 test("Pi tool calls are recognized in each agent's naming", () => {
 	assert.equal(piToolRef("mcp__pi__echo_secret", undefined), "echo_secret");
 	assert.equal(piToolRef(undefined, "mcp.pi.echo_secret"), "echo_secret");

@@ -82,6 +82,10 @@ const ROOT_COMBINATORS = ["anyOf", "oneOf", "allOf"] as const;
  * combinator. Flatten it into one object, keeping the root properties first,
  * and state the lost constraint in the description; Pi still validates the
  * arguments against the full schema.
+ * WARN: lossy by design: of each branch only `properties` and `required` are read. Property schemas are
+ * copied whole, combinators inside them included; any other keyword on a branch, a combinator too, is
+ * dropped. `allOf` requirements stay in `required`; `anyOf`/`oneOf` ones only in the description. A
+ * property defined more than once keeps its root, then first-branch, definition.
  */
 export function flattenRootCombinators(schema: Record<string, unknown>): { schema: Record<string, unknown>; note?: string } {
 	const present = ROOT_COMBINATORS.filter((key) => Array.isArray(schema[key]));

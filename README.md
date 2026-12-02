@@ -289,6 +289,17 @@ Global keys:
 - Agents may time out long MCP calls on their side (for example while a Pi
   tool waits on the user). Claude Code's limit is effectively unbounded;
   other agents were not measured.
+- A Pi tool whose parameter schema has a top-level `anyOf`, `oneOf` or
+  `allOf` is offered over MCP with that combinator flattened into one object
+  schema, since some agents (Claude Code) drop such tools. This is a lossy
+  compatibility transform. Of each branch only `properties` and `required`
+  are read: property schemas are copied whole, combinators inside them
+  included, and any other keyword on a branch, a nested `anyOf`, `oneOf` or
+  `allOf` too, is dropped. The requirements of `allOf` branches stay in the
+  served schema's `required`; those of `anyOf` and `oneOf` branches are only
+  stated in the tool description. A property defined more than once keeps
+  its root, then first-branch, definition. Pi validates the arguments
+  against the full schema when it runs the tool.
 - No ACP client capabilities (`fs`, `terminal`) are offered, so agents use
   their own file and terminal tools. Other agent→client requests get
   method-not-found.
