@@ -975,6 +975,215 @@ test("aborting a continuation while its own steering request is out ends it befo
 	}
 });
 
+test("aborting the only continuation while its steer is out and an agent tool call is buffered ends it aborted, not at that tool call", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const env = { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_STEER_GATE_TOOL: "1", FAKE_GATE_DIR: gateDir };
+	const handle = makeProvider([agent({ env })], { nativeTools: () => true });
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const first = await step(handle, messages);
+	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const controller = new AbortController();
+	const continued = collect(handle.provider.streamSimple(model(handle), normalizeContext({ tools: [echoTool], messages }), { signal: controller.signal }));
+	await until(() => existsSync(join(gateDir, "steer-arrived")), "the continuation's steer reaches the agent after its tool call");
+	controller.abort();
+	try {
+		const last = (await within(continued, "the aborted continuation to end while its steer is unanswered", 2000)).at(-1);
+		const stop = last?.type === "done" ? last.message.stopReason : last?.type;
+		assert.ok(last?.type === "error" && last.reason === "aborted", `the continuation ends with ${stop}`);
+		assert.ok(!last.error.content.some((block) => block.type === "toolCall"), "no buffered tool call is returned");
+		assert.doesNotMatch(textOf(last.error), /Gated tool/, "the aborted message streams none of the buffered events");
+	} finally {
+		writeFileSync(join(gateDir, "steer-release"), "");
+	}
+});
+
+test("a continuation aborted after its steering wait ends but before it attaches ends aborted, not at a buffered tool call", async () => {
+	// WHY: the abort lands k microtasks after the refused steer is logged, for each k across the window between the
+	// steering wait settling and the attach; a toolUse is only right when the stream ended before the abort.
+	const later = (ticks: number, run: () => void): void => (ticks === 0 ? run() : queueMicrotask(() => later(ticks - 1, run)));
+	for (let ticks = 0; ticks <= 16; ticks++) {
+		const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+		const controller = new AbortController();
+		const log = (message: string): void => {
+			if (/_session\/steering failed/.test(message)) later(ticks, () => controller.abort());
+		};
+		const env = { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_STEER_GATE_TOOL: "1", FAKE_STEER_GATE_REFUSAL: "error", FAKE_GATE_DIR: gateDir };
+		const handle = makeProvider([agent({ env })], { log, nativeTools: () => true });
+		try {
+			const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+			const first = await step(handle, messages);
+			messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+			const stream = handle.provider.streamSimple(model(handle), normalizeContext({ tools: [echoTool], messages }), { signal: controller.signal });
+			let abortedBeforeEnd = false;
+			const push = stream.push.bind(stream);
+			stream.push = (event) => {
+				if (event.type === "done" || event.type === "error") abortedBeforeEnd = controller.signal.aborted;
+				push(event);
+			};
+			const continued = collect(stream);
+			await until(() => existsSync(join(gateDir, "steer-arrived")), "the continuation's steer reaches the agent after its tool call");
+			writeFileSync(join(gateDir, "steer-release"), "");
+			const last = (await within(continued, `the continuation to end (abort ${ticks} microtasks after the refusal)`, 5000)).at(-1);
+			if (!abortedBeforeEnd) continue;
+			const stop = last?.type === "done" ? last.message.stopReason : last?.type;
+			assert.ok(last?.type === "error" && last.reason === "aborted", `aborted ${ticks} microtasks after the refusal, the continuation ends with ${stop}`);
+		} finally {
+			handles.splice(handles.indexOf(handle), 1);
+			handle.dispose();
+			rmSync(gateDir, { recursive: true, force: true });
+		}
+	}
+});
+
+test("a continuation aborted after its steering answer settles the wait, but before it resumes, hands nothing over", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const first = await step(handle, messages);
+	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const controller = new AbortController();
+	// WHY: the wait drops its abort listener once the answer has settled it, before the continuation resumes; aborting
+	// right there lands in that window every time.
+	let armed = false;
+	let fired = false;
+	const remove = controller.signal.removeEventListener.bind(controller.signal);
+	controller.signal.removeEventListener = (...args: Parameters<AbortSignal["removeEventListener"]>) => {
+		remove(...args);
+		if (!armed || args[0] !== "abort") return;
+		armed = false;
+		fired = true;
+		controller.abort();
+	};
+	const continued = collect(handle.provider.streamSimple(model(handle), normalizeContext({ tools: [echoTool], messages }), { signal: controller.signal }));
+	await until(() => existsSync(join(gateDir, "steer-arrived")), "the continuation's steer reaches the agent");
+	armed = true;
+	writeFileSync(join(gateDir, "steer-release"), "");
+	const last = (await within(continued, "the continuation to end", 5000)).at(-1);
+	assert.ok(fired, "the abort landed after the steering answer settled the wait");
+	assert.ok(last?.type === "error" && last.reason === "aborted", `the continuation ends with ${last?.type}`);
+	messages.push(user("ECHO CALLREPORT after"));
+	const next = textOf(await step(handle, messages));
+	assert.doesNotMatch(next, /CANCELLEDCALL<<<echoed hi/, "the aborted continuation did not hand the tool result over");
+	assert.match(next, /CANCELLEDCALL<<<The turn ended before Pi ran this tool\.>>>$/);
+});
+
+for (const wait of ["its own", "an older continuation's"] as const) {
+	test(`a continuation never hands a tool result over once its signal aborted after ${wait} steering answer settled the wait`, async (t) => {
+		// WHY: the abort lands 0 to 8 microtasks after the wait drops its abort listener, across the window between the
+		// answer settling the wait and the handoff. Whatever the timing, a result handed over must not follow the abort.
+		const { turns } = spyOnMcpCalls(t);
+		const later = (ticks: number, run: () => void): void => (ticks === 0 ? run() : queueMicrotask(() => later(ticks - 1, run)));
+		const seen = new Set<boolean>();
+		for (let ticks = 0; ticks <= 8; ticks++) {
+			const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+			const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
+			try {
+				const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+				const first = await step(handle, messages);
+				const turn = turns.at(-1);
+				assert.ok(turn, "the turn was captured");
+				messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+				const context = normalizeContext({ tools: [echoTool], messages });
+				const controller = new AbortController();
+				let handedOver = false;
+				let handedOverAborted = false;
+				const remove = turn.piCalls.delete.bind(turn.piCalls);
+				turn.piCalls.delete = (id: string) => {
+					// WHY: a running turn's call leaves `piCalls` only when a continuation hands its result over.
+					if (turn.outcome === null) {
+						handedOver = true;
+						if (controller.signal.aborted) handedOverAborted = true;
+					}
+					return remove(id);
+				};
+				let armed = false;
+				const removeListener = controller.signal.removeEventListener.bind(controller.signal);
+				controller.signal.removeEventListener = (...args: Parameters<AbortSignal["removeEventListener"]>) => {
+					removeListener(...args);
+					if (!armed || args[0] !== "abort") return;
+					armed = false;
+					later(ticks, () => controller.abort());
+				};
+				const stream = (signal?: AbortSignal) => collect(handle.provider.streamSimple(model(handle), context, signal ? { signal } : {}));
+				// The steering request goes out with the first continuation; with an older one, the aborted one waits on its request.
+				const streams = [stream(wait === "its own" ? controller.signal : undefined)];
+				await until(() => existsSync(join(gateDir, "steer-arrived")), "the steer reaches the agent");
+				if (wait !== "its own") streams.push(stream(controller.signal));
+				armed = true;
+				writeFileSync(join(gateDir, "steer-release"), "");
+				for (const events of streams) await within(events, `the continuation to end (abort ${ticks} microtasks after the wait settled)`, 5000);
+				assert.ok(controller.signal.aborted, `the abort fired (${ticks} microtasks)`);
+				assert.ok(!handedOverAborted, `a tool result was handed over after the signal aborted (${ticks} microtasks after the wait settled)`);
+				seen.add(handedOver);
+			} finally {
+				handles.splice(handles.indexOf(handle), 1);
+				handle.dispose();
+				rmSync(gateDir, { recursive: true, force: true });
+			}
+		}
+		assert.deepEqual([...seen].sort(), [false, true], "the sweep covers aborts both before and after the handoff");
+	});
+}
+
+test("a request aborted before it attaches to a turn that already ended drops that turn, so a retry does not replay it", async () => {
+	const handle = makeProvider([agent({ env: { FAKE_MCP_GIVEUP: "1" } })]);
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const first = await step(handle, messages);
+	// The agent stops waiting for the call and ends its turn, whose reply is buffered for the next Pi message.
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	messages.push(first, ...(await answerTools(handle, first)));
+	const context = normalizeContext({ tools: [echoTool], messages });
+	const controller = new AbortController();
+	const stream = handle.provider.streamSimple(model(handle), context, { signal: controller.signal });
+	// WHY: the continuation has handed its results over and waits to resume, so it reaches attach already aborted.
+	controller.abort();
+	const last = (await within(collect(stream), "the aborted continuation to end", 5000)).at(-1);
+	assert.ok(last?.type === "error" && last.reason === "aborted", `the aborted continuation ends with ${last?.type}`);
+	assert.doesNotMatch(textOf(last.error), /AGENT-WENT-ON/);
+	const retry = (await within(collect(handle.provider.streamSimple(model(handle), context, {})), "the retry to end", 5000)).at(-1);
+	const retried = retry?.type === "done" ? textOf(retry.message) : retry?.type === "error" ? textOf(retry.error) : "";
+	assert.doesNotMatch(retried, /AGENT-WENT-ON/, "the retry does not replay the ended turn's buffered reply");
+});
+
+test("a continuation that saw itself superseded after a refused steer is not handed the turn back when the newer one aborts", async () => {
+	// WHY: the newer continuation is aborted k microtasks after the refused steer is logged, for each k across the
+	// window in which the older one has skipped the handoff but not yet ended. Handed the turn back there, the older
+	// one attached without answering the agent's MCP call, so the turn never went on.
+	const later = (ticks: number, run: () => void): void => (ticks === 0 ? run() : queueMicrotask(() => later(ticks - 1, run)));
+	for (let ticks = 0; ticks <= 12; ticks++) {
+		const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+		let abortNewer = (): void => {};
+		const log = (message: string): void => {
+			if (/_session\/steering failed/.test(message)) later(ticks, () => abortNewer());
+		};
+		const env = { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_STEER_GATE_REFUSAL: "error", FAKE_GATE_DIR: gateDir };
+		const handle = makeProvider([agent({ env })], { log });
+		try {
+			const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+			const first = await step(handle, messages);
+			messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+			const context = normalizeContext({ tools: [echoTool], messages });
+			const older = collect(handle.provider.streamSimple(model(handle), context, {}));
+			await until(() => existsSync(join(gateDir, "steer-arrived")), "the older continuation's steer reaches the agent");
+			const controller = new AbortController();
+			abortNewer = () => controller.abort();
+			const newer = collect(handle.provider.streamSimple(model(handle), context, { signal: controller.signal }));
+			writeFileSync(join(gateDir, "steer-release"), "");
+			for (const [label, events] of [["older", older], ["newer", newer]] as const) {
+				const last = (await within(events, `the ${label} continuation to end (abort ${ticks} microtasks after the refusal)`, 5000)).at(-1);
+				if (last?.type !== "done") continue;
+				assert.match(textOf(last.message), /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW/, `the ${label} continuation finished with the fallback (${ticks} microtasks)`);
+			}
+		} finally {
+			handles.splice(handles.indexOf(handle), 1);
+			handle.dispose();
+			rmSync(gateDir, { recursive: true, force: true });
+		}
+	}
+});
+
 for (const [label, result] of [
 	["null", "null"],
 	["an unknown shape", '{"status":"ok"}'],

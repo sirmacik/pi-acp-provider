@@ -318,6 +318,18 @@ export function createTurnLifecycle({ lives, claims, pendingSteers, syncOf, repo
 		// WHY: only one Pi message streams a turn; one it replaces would otherwise never end.
 		turn.attached?.displace();
 		bindAbort(turn, turn.outcome ? undefined : signal);
+		// WARN: a request aborted before it attaches (after its last await, before this call) ends here, with a running
+		// turn cancelled above: draining the buffer first could end it at a tool call buffered while Pi ran tools. A turn
+		// that already ended is dropped as `finish` would, so a retry of the same results cannot replay its buffer.
+		if (signal?.aborted) {
+			if (turn.outcome) {
+				turn.buffer.length = 0;
+				if (lives.get(turn.key) === turn) lives.delete(turn.key);
+				if (claims.get(turn.key) === turn.controller) claims.delete(turn.key);
+			}
+			writer.fail("aborted", "Request was aborted");
+			return;
+		}
 		const renderTool = createToolRenderer((text) => writer.append("text", text));
 		let ended = false;
 		const endAt = (toolCall: ToolCall): void => {

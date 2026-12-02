@@ -120,6 +120,8 @@
  *                   the answer until FAKE_GATE_DIR/steer-release exists
  *     FAKE_STEER_GATE_REFUSAL=error|<json>  with FAKE_STEER_GATE, does not take the steer and, once
  *                   released, answers with an RPC error or that result instead
+ *     FAKE_STEER_GATE_TOOL=1  with FAKE_STEER_GATE, first reports its own tool call "g1" in progress
+ *                   and waits 100ms before creating steer-arrived, so the provider has it buffered
  */
 
 import { spawn } from "node:child_process";
@@ -820,12 +822,17 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			} else if (running && !running.finished && process.env.FAKE_STEER_GATE === "1") {
 				const refusal = process.env.FAKE_STEER_GATE_REFUSAL;
 				if (refusal === undefined) steered.push(steerText);
-				writeFileSync(`${process.env.FAKE_GATE_DIR}/steer-arrived`, "");
-				void gate("steer-release").then(() => {
-					if (refusal === undefined) reply(message.id, { outcome: "steered" });
-					else if (refusal === "error") replyError(message.id, -32603, "fake steering failure");
-					else reply(message.id, JSON.parse(refusal));
-				});
+				if (process.env.FAKE_STEER_GATE_TOOL === "1") {
+					update(message.params.sessionId, { sessionUpdate: "tool_call", toolCallId: "g1", title: "Gated tool", kind: "execute", status: "in_progress" });
+				}
+				void (process.env.FAKE_STEER_GATE_TOOL === "1" ? sleep(100) : Promise.resolve())
+					.then(() => writeFileSync(`${process.env.FAKE_GATE_DIR}/steer-arrived`, ""))
+					.then(() => gate("steer-release"))
+					.then(() => {
+						if (refusal === undefined) reply(message.id, { outcome: "steered" });
+						else if (refusal === "error") replyError(message.id, -32603, "fake steering failure");
+						else reply(message.id, JSON.parse(refusal));
+					});
 			} else if (running && !running.finished) {
 				steered.push(steerText);
 				reply(message.id, { outcome: "steered" });

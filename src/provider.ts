@@ -380,7 +380,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			const isNewest = (): boolean => live.continuation === continuation;
 			syncOf(live)?.ownStamps.add(message.timestamp);
 			stream.push({ type: "start", partial: message });
-			const aborted = await continueTurn(live, tail, isNewest, signal);
+			const aborted = await continueTurn(live, tail, continuation, signal);
 			continuation.done = true;
 			if (aborted) {
 				// WHY: only this request was aborted. An older one still waiting on the same steering answer takes
@@ -390,10 +390,11 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 					while (survivor?.done) survivor = survivor.previous;
 					live.continuation = survivor;
 				}
-				if (live.continuation !== undefined) {
-					writer.fail("aborted", "Request was aborted");
-					return;
-				}
+				// WHY: an aborted request never attaches: attaching would first stream the events buffered while Pi
+				// ran tools, and could end this request at a buffered tool call instead of as aborted.
+				if (live.continuation === undefined) live.controller.abort();
+				writer.fail("aborted", "Request was aborted");
+				return;
 			} else if (!isNewest()) {
 				writer.fail("aborted", "A newer request continued this ACP turn.");
 				return;
@@ -513,8 +514,16 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 	 * the steering messages Pi queued after them.
 	 */
 	/** Returns true when `signal` aborted it while it waited on a steering answer, before it handed anything over. */
-	async function continueTurn(turn: LiveTurn, tail: readonly Message[], isNewest: () => boolean, signal: AbortSignal | undefined): Promise<boolean> {
+	async function continueTurn(turn: LiveTurn, tail: readonly Message[], continuation: Continuation, signal: AbortSignal | undefined): Promise<boolean> {
 		const state = syncOf(turn);
+		// WARN: a continuation that stops waiting, aborted or superseded, is marked done in the same step, before
+		// its caller resumes: a newer one aborted in between would otherwise hand the turn back to it, and it would
+		// attach without having handed over the tool results or queued the fallback it skipped.
+		const stop = (aborted: boolean): boolean => {
+			continuation.done = true;
+			return aborted;
+		};
+		const isNewest = (): boolean => turn.continuation === continuation;
 		const results = tail.filter(
 			(candidate): candidate is ToolResultMessage => candidate.role === "toolResult" && turn.piCalls.has(candidate.toolCallId),
 		);
@@ -523,13 +532,16 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		// results over, so the agent has the steer first, and if the agent refused it, falls back for them.
 		// WHY: a continuation aborted while it waits on a steering request stops waiting at once and lets the
 		// caller end it; the request itself goes on, and its own cleanup runs when it settles.
+		// WARN: each wait is followed by a check of `signal` with no await between it and the handoff: the signal can
+		// abort after the answer settled the wait and before this resumes, and a request aborted then must not hand
+		// anything over, so its caller can still give the turn back to an older waiter or cancel it.
 		const waitFor = (steered: Promise<boolean>): Promise<boolean | undefined> => abortable(steered, signal).catch(() => undefined);
 		let refused: UserMessage[] = [];
 		const out = turn.steeringRequest;
 		if (out) {
 			const steered = await waitFor(out.steered);
-			if (steered === undefined) return true;
-			if (!isNewest()) return false;
+			if (steered === undefined || signal?.aborted) return stop(true);
+			if (!isNewest()) return stop(false);
 			const inTail = new Set(tail.map(messageKey));
 			if (!steered) refused = out.steers.filter((steer) => inTail.has(messageKey(steer)) && !state?.delivered.has(messageKey(steer)));
 		}
@@ -563,8 +575,8 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			turn.steeringRequest = request;
 			const delivered = await waitFor(request.steered);
 			// WHY: a newer request continued the turn meanwhile; it waited for this answer and handles this tail's results and steers.
-			if (delivered === undefined) return true;
-			if (!isNewest()) return false;
+			if (delivered === undefined || signal?.aborted) return stop(true);
+			if (!isNewest()) return stop(false);
 			steerDelivered = delivered;
 		}
 		for (const [index, result] of results.entries()) {
