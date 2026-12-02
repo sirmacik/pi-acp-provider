@@ -180,26 +180,35 @@ function readBody(request: IncomingMessage, limit: number): Promise<Buffer | nul
 
 /**
  * Calls `onLine` for each newline-terminated line of `socket`, in order and synchronously, so a line can change
- * the limit of the next. Destroys the socket once a line, complete or not, exceeds `limit()` bytes; an oversized
- * line is never decoded or parsed.
+ * the limit of the next, with what `onStart` returned when the line's first byte arrived. Destroys the socket once
+ * a line, complete or not, exceeds `limit()` bytes; an oversized line is never decoded or parsed.
  */
-function readLines(socket: Socket, limit: () => number, onLine: (line: string) => void): void {
+function readLines<Start>(
+	socket: Socket,
+	limit: () => number,
+	onStart: () => Start,
+	onLine: (line: string, start: Start) => void,
+): void {
 	let pending: Buffer[] = [];
 	let pendingBytes = 0;
+	let started: { value: Start } | undefined;
 	socket.on("data", (chunk: Buffer) => {
 		let start = 0;
-		while (!socket.destroyed) {
+		while (!socket.destroyed && start < chunk.length) {
 			const newline = chunk.indexOf(0x0a, start);
 			const end = newline === -1 ? chunk.length : newline;
+			started ??= { value: onStart() };
 			pendingBytes += end - start;
 			if (pendingBytes > limit()) return void socket.destroy();
 			pending.push(chunk.subarray(start, end));
 			if (newline === -1) return;
 			const line = Buffer.concat(pending).toString("utf8");
+			const { value } = started;
 			pending = [];
 			pendingBytes = 0;
+			started = undefined;
 			start = newline + 1;
-			onLine(line);
+			onLine(line, value);
 		}
 	});
 }
@@ -569,7 +578,10 @@ export class PiMcpServer {
 			for (const controller of inflight.values()) controller.abort();
 		});
 		// WHY: the limit is read per line, so a request sent in the same chunk as the handshake gets the post-handshake limit.
-		readLines(socket, () => (owner === null ? MAX_HELLO_BYTES : this.maxRequestBytes), (line) => {
+		// WHY: admission is taken when a request line starts, as HTTP takes it before the body uploads, so a
+		// request whose bytes span the end of one turn belongs to the turn it started in.
+		const admitNow = (): unknown => (owner === null ? undefined : this.options.admit?.(owner.agentId, owner.nonce));
+		readLines(socket, () => (owner === null ? MAX_HELLO_BYTES : this.maxRequestBytes), admitNow, (line, admission) => {
 			let message: unknown;
 			try {
 				message = JSON.parse(line);
@@ -598,7 +610,6 @@ export class PiMcpServer {
 				return;
 			}
 			if (!this.sockets.has(socket)) return;
-			const admission = this.options.admit?.(owner.agentId, owner.nonce);
 			void this.handle(message, owner.agentId, owner.nonce, inflight, undefined, "stdio", admission).then((reply) => {
 				if (reply && socket.writable) socket.write(`${JSON.stringify(reply)}\n`);
 			});

@@ -18,6 +18,8 @@ import type { AcpClient, SessionInstance } from "../src/acp-client.ts";
 import type { AcpAgentInfo } from "../src/acp.ts";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { once } from "node:events";
+import { connect } from "node:net";
+import { createInterface } from "node:readline";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -1463,8 +1465,8 @@ test("after a respawn reuses a session id, a turn parked at a native tool call d
 	assert.match(textOf(after), /^ECHO\[sess-1\]<<<ECHO after>>>$/, "conversation c keeps its session, which reuses the parked turn's id");
 });
 
-/** Pi's tool bridge over fake turns and a fake client, with an HTTP MCP session per bound ACP session. */
-async function bridgeHarness(t: TestContext) {
+/** Pi's tool bridge over fake turns and a fake client, with an MCP session (HTTP by default) per bound ACP session. */
+async function bridgeHarness(t: TestContext, transport: "http" | "stdio" = "http") {
 	const lives = new Map<string, LiveTurn>();
 	const claims = new Map<string, AbortController>();
 	const dispatched: { turn: LiveTurn; id: string }[] = [];
@@ -1485,7 +1487,7 @@ async function bridgeHarness(t: TestContext) {
 		log: undefined,
 	});
 	t.after(() => bridge.dispose());
-	const config = agent({ mcpTransport: "http" });
+	const config = agent({ mcpTransport: transport });
 	const instances = new Map<string, SessionInstance>();
 	const client = { instance: (sessionId: string) => instances.get(sessionId) } as unknown as AcpClient;
 	const info = { capabilities: { mcpHttp: true, image: false, systemPrompt: false, steering: false } } as AcpAgentInfo;
@@ -1498,6 +1500,13 @@ async function bridgeHarness(t: TestContext) {
 		const params = setup.params(info);
 		instances.set(sessionId, {} as SessionInstance);
 		setup.settled?.(params, sessionId);
+		if (transport === "stdio") {
+			const [stdio] = params.mcpServers as { args: string[]; env: { name: string; value: string }[] }[];
+			assert.ok(stdio);
+			const env = Object.fromEntries(stdio.env.map((variable) => [variable.name, variable.value]));
+			const hello = { token: env.PI_MCP_TOKEN, agent: env.PI_MCP_AGENT, session: env.PI_MCP_SESSION };
+			return { url: "", headers: {}, listed: async (): Promise<string[]> => [], instance: instances.get(sessionId), socketPath: stdio.args[1]!, hello };
+		}
 		const [entry] = params.mcpServers as { url: string; headers: { name: string; value: string }[] }[];
 		assert.ok(entry);
 		const headers = { ...Object.fromEntries(entry.headers.map((header) => [header.name, header.value])), "content-type": "application/json" };
@@ -1505,7 +1514,7 @@ async function bridgeHarness(t: TestContext) {
 			const response = await fetch(entry.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }), signal: AbortSignal.timeout(2000) });
 			return ((await response.json()) as { result: { tools: { name: string }[] } }).result.tools.map((tool) => tool.name);
 		};
-		return { url: entry.url, headers, listed, instance: instances.get(sessionId) };
+		return { url: entry.url, headers, listed, instance: instances.get(sessionId), socketPath: "", hello: {} };
 	};
 	const turn = (key: string, sessionId: string): LiveTurn => {
 		const live = new LiveTurn({
@@ -1572,6 +1581,58 @@ test("an HTTP tool call admitted and completed during one turn runs in that turn
 	harness.lives.set("conv", live);
 	const admitted = harness.lookedUp();
 	const call = partialCall(endpoint.url, endpoint.headers);
+	await admitted;
+	call.finish();
+	for (let waited = 0; harness.dispatched.length === 0 && waited < 2000; waited += 10) await sleep(10);
+	assert.equal(harness.dispatched[0]?.turn, live);
+	live.piCalls.get(harness.dispatched[0]!.id)?.resolve({ content: [{ type: "text", text: "ran" }] });
+	assert.equal((await call.reply).result.content[0]?.text, "ran");
+});
+
+/** Authenticates on the stdio relay socket and sends all of an echo tools/call line but its last bytes; `finish` sends them. */
+async function partialStdioCall(socketPath: string, hello: object) {
+	const socket = connect(socketPath);
+	await once(socket, "connect");
+	socket.on("error", () => {});
+	type Reply = { result: { content: { text: string }[]; isError?: boolean } };
+	const answered = new Promise<Reply>((resolve) =>
+		createInterface({ input: socket })
+			.on("line", (line) => resolve(JSON.parse(line) as Reply))
+			.on("error", () => {}),
+	);
+	const reply = Promise.race([
+		answered,
+		sleep(2000).then((): Reply => ({ result: { content: [{ text: "no reply within 2000ms" }], isError: true } })),
+	]).finally(() => socket.destroy());
+	const line = `${JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "echo", arguments: { text: "hi" } } })}\n`;
+	socket.write(`${JSON.stringify(hello)}\n${line.slice(0, -5)}`);
+	return { reply, finish: () => socket.write(line.slice(-5)) };
+}
+
+test("a stdio tool call whose line starts during one turn is refused once a later turn of the session runs", async (t) => {
+	const harness = await bridgeHarness(t, "stdio");
+	harness.bridge.updateServedTools(harness.config, "conv", harness.context);
+	const endpoint = await harness.bind("conv", "s1");
+	harness.lives.set("conv", harness.turn("conv", "s1"));
+	const admitted = harness.lookedUp();
+	const call = await partialStdioCall(endpoint.socketPath, endpoint.hello);
+	await admitted;
+	harness.lives.set("conv", harness.turn("conv", "s1"));
+	call.finish();
+	const reply = await call.reply;
+	assert.equal(reply.result.isError, true);
+	assert.match(reply.result.content[0]?.text ?? "", /not running a turn/);
+	assert.deepEqual(harness.dispatched, [], "the call never reaches the later turn");
+});
+
+test("a stdio tool call started and completed during one turn runs in that turn", async (t) => {
+	const harness = await bridgeHarness(t, "stdio");
+	harness.bridge.updateServedTools(harness.config, "conv", harness.context);
+	const endpoint = await harness.bind("conv", "s1");
+	const live = harness.turn("conv", "s1");
+	harness.lives.set("conv", live);
+	const admitted = harness.lookedUp();
+	const call = await partialStdioCall(endpoint.socketPath, endpoint.hello);
 	await admitted;
 	call.finish();
 	for (let waited = 0; harness.dispatched.length === 0 && waited < 2000; waited += 10) await sleep(10);
