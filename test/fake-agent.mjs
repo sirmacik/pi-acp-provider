@@ -16,6 +16,12 @@
  *   - "REFUSAL"     finishes with stopReason "refusal"
  *   - "ONESHOT"     first reports a tool call that is already completed
  *   - "DIFF"        first reports an edit tool call with a diff
+ *   - "TWOTOOLS"    reports two pending tool calls "o1" and "o2", completes o2 ("b-out") before o1
+ *                   ("a-out"), then replies "both done"
+ *   - "HOLD"        holds tool call "t1" in progress until the file FAKE_GATE_DIR/release exists
+ *                   (up to 10s; past that the reply starts "HOLD-TIMEOUT"), then goes on as usual
+ *   - "UNFINISHED"  reports tool call "u1" in progress with output "building...", and after 200ms
+ *                   replies "gave up waiting" and ends the turn without finishing u1
  *   - "USAGE"       sends usage_update (used 1234, size 200000) and a summed prompt `usage`
  *     FAKE_USAGE_SIZE=<raw JSON number>  sends that literal as the size instead (e.g. 1e999)
  *   - "LONGLOOP"    like USAGE, but a many-call turn whose summed cacheRead is far past the
@@ -83,7 +89,7 @@
 
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 
 if (process.env.FAKE_ORPHAN) {
 	const script = `process.on("SIGTERM", () => {}); require("node:fs").writeFileSync(${JSON.stringify(process.env.FAKE_ORPHAN)}, String(process.pid)); setInterval(() => {}, 1000);`;
@@ -109,6 +115,16 @@ const replyError = (id, code, message) => emit({ jsonrpc: "2.0", id, error: { co
 const update = (sessionId, sessionUpdate) =>
 	emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: sessionUpdate } });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Waits until the test creates FAKE_GATE_DIR/<name>; false after `ms` without it. */
+async function gate(name, ms = 10_000) {
+	const path = `${process.env.FAKE_GATE_DIR}/${name}`;
+	for (let waited = 0; waited < ms; waited += 10) {
+		if (existsSync(path)) return true;
+		await sleep(10);
+	}
+	return false;
+}
 
 const MODELS = process.env.FAKE_MODELS;
 /** FAKE_MODEL_THOUGHTS: each model's reasoning levels (null: none). */
@@ -495,6 +511,31 @@ async function handlePrompt(message) {
 	if (text.includes("AUTH")) return replyError(message.id, -32000, "Authentication required");
 	if (text.includes("RPCERROR")) return replyError(message.id, -32603, "fake rpc failure");
 
+	const scripted = text.includes("TWOTOOLS")
+		? [
+				{ sessionUpdate: "tool_call", toolCallId: "o1", title: "read a", kind: "read", status: "pending" },
+				{ sessionUpdate: "tool_call", toolCallId: "o2", title: "read b", kind: "read", status: "pending" },
+				{ sessionUpdate: "tool_call_update", toolCallId: "o2", status: "completed", content: [{ type: "content", content: { type: "text", text: "b-out" } }] },
+				{ sessionUpdate: "tool_call_update", toolCallId: "o1", status: "completed", content: [{ type: "content", content: { type: "text", text: "a-out" } }] },
+				{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "both done" } },
+			]
+		: text.includes("UNFINISHED")
+			? [
+					{ sessionUpdate: "tool_call", toolCallId: "u1", title: "long build", kind: "execute", status: "in_progress", content: [{ type: "content", content: { type: "text", text: "building..." } }] },
+					{ delay: 200 },
+					{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "gave up waiting" } },
+				]
+			: null;
+	if (scripted) {
+		for (const step of scripted) {
+			if (turn.finished || turn.cancelled) return;
+			if (step.delay) await sleep(step.delay);
+			else update(sessionId, step);
+			await sleep(30);
+		}
+		return turn.finish("end_turn");
+	}
+
 	let approved = null;
 	if (text.includes("PERMISSION")) {
 		const response = await askPermission(sessionId, "t0", "rm -rf build");
@@ -544,6 +585,9 @@ async function handlePrompt(message) {
 	for (const step of steps) {
 		if (turn.finished || turn.cancelled) return;
 		update(sessionId, step);
+		if (text.includes("HOLD") && step.toolCallId === "t1" && step.status === "in_progress" && !(await gate("release"))) {
+			update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "HOLD-TIMEOUT " } });
+		}
 		if (step.status === "completed" && text.includes("CRASH")) process.exit(3);
 		await sleep(stepDelay);
 	}

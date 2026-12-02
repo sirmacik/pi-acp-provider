@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
@@ -897,7 +897,7 @@ async function nativeTurn(handle: AcpProviderHandle, text: string) {
 		const last = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), {}))).at(-1);
 		assert.ok(last);
 		finals.push(last);
-		if (last.type !== "done" || last.reason !== "toolUse") return { finals, results };
+		if (last.type !== "done" || last.reason !== "toolUse") return { finals, results, messages };
 		messages.push(last.message);
 		for (const block of last.message.content) {
 			if (block.type !== "toolCall") continue;
@@ -1057,6 +1057,120 @@ test("native tools: two conversations' mirrored calls get distinct ids and stay 
 	const last = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: a.messages }), { sessionId: "conv-a" }))).at(-1);
 	assert.ok(last?.type === "done", `conversation a ends with ${last?.type}`);
 	assert.match(messageText(last.message), /^Hello world #\d+$/);
+});
+
+test("native tools: two overlapping tool calls each get their own row and their own result", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "TWOTOOLS go");
+	assert.deepEqual(
+		finals.map((event) => (event.type === "done" ? event.reason : event.type)),
+		["toolUse", "toolUse", "stop"],
+	);
+	assert.deepEqual(
+		results.map((result) => [(result.args as { title: string }).title, result.details.status, result.details.output]),
+		[
+			["read a", "completed", "a-out"],
+			["read b", "completed", "b-out"],
+		],
+	);
+	const last = finals.at(-1);
+	assert.ok(last?.type === "done");
+	assert.equal(messageText(last.message), "both done");
+});
+
+test("native tools: a turn that ends while a mirrored row waits resolves it with the last reported state", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const model = firstModel(handle);
+	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "UNFINISHED go" }], timestamp: Date.now() }];
+	const first = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), {}))).at(-1);
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	const call = first.message.content.at(-1);
+	assert.ok(call?.type === "toolCall");
+	let settled = false;
+	const waiting = handle.awaitTool(call.id, undefined, () => {}).finally(() => (settled = true));
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(settled, false, "the row waits while the agent still runs the call");
+	const result = toToolResult(await waiting);
+	assert.equal(result.details.status, "in_progress");
+	assert.equal(result.details.output, "building...");
+	assert.equal(result.isError, undefined);
+	messages.push(first.message, {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: result.content,
+		details: result.details,
+		isError: false,
+		timestamp: Date.now(),
+	} as Message);
+	const last = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), {}))).at(-1);
+	assert.ok(last?.type === "done" && last.reason === "stop", `the turn ends with ${last?.type}`);
+	assert.equal(messageText(last.message), "gave up waiting");
+});
+
+test("native tools: an agent exit between two tool calls fails the turn and the next prompt recovers", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	// ONESHOT reports an already completed call first; CRASH exits right after it, before the next call.
+	const { finals, results, messages } = await nativeTurn(handle, "ONESHOT CRASH go");
+	assert.deepEqual(
+		finals.map((event) => (event.type === "done" ? event.reason : event.type)),
+		["toolUse", "error"],
+	);
+	assert.equal(results[0]?.details.output, "2 notes");
+	const failed = finals[1];
+	assert.ok(failed?.type === "error");
+	assert.match(failed.error.errorMessage ?? "", /Fake agent exited unexpectedly/);
+	messages.push(failed.error, { role: "user", content: [{ type: "text", text: "ECHO again" }], timestamp: Date.now() });
+	const next = (await collect(handle.provider.streamSimple(firstModel(handle), normalizeContext({ messages }), {}))).at(-1);
+	assert.ok(next?.type === "done", `the next prompt ends with ${next?.type}`);
+	assert.match(messageText(next.message), /^ECHO\[sess-1\]<<<[\s\S]*ECHO again>>>$/);
+});
+
+test("native tools: a request on another agent while a turn waits on a mirrored row leaves that turn and session intact", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const handle = makeProvider(
+		[fakeAgent({ env: { FAKE_GATE_DIR: gateDir } }), fakeAgent({ id: "other", name: "Other agent" })],
+		{ nativeTools: () => true },
+	);
+	const [fake, other] = handle.provider.getModels();
+	assert.ok(fake && other);
+	const options = { sessionId: "conv" };
+	// HOLD keeps the first agent's tool call in progress until the test creates the release file.
+	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "HOLD go" }], timestamp: Date.now() }];
+	const first = (await collect(handle.provider.streamSimple(fake, normalizeContext({ messages }), options))).at(-1);
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	const call = first.message.content.at(-1);
+	assert.ok(call?.type === "toolCall");
+	let settled = false;
+	const waiting = handle.awaitTool(call.id, undefined, () => {}).finally(() => (settled = true));
+
+	const switched = (await collect(handle.provider.streamSimple(other, userContext("ECHO on other"), options))).at(-1);
+	assert.ok(switched?.type === "done");
+	assert.match(messageText(switched.message), /^ECHO\[sess-1\]<<<ECHO on other>>>$/);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(settled, false, "the first agent's row still waits after the other agent's request ended");
+
+	writeFileSync(join(gateDir, "release"), "");
+	const result = toToolResult(await waiting);
+	assert.equal(result.details.status, "completed");
+	assert.equal(result.details.output, "3 matches\nsecond line");
+	messages.push(first.message, {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: result.content,
+		details: result.details,
+		isError: false,
+		timestamp: Date.now(),
+	} as Message);
+	const last = (await collect(handle.provider.streamSimple(fake, normalizeContext({ messages }), options))).at(-1);
+	assert.ok(last?.type === "done" && last.reason === "stop", `the first agent's turn ends with ${last?.type}`);
+	assert.match(messageText(last.message), /^Hello world #0$/);
+	messages.push(last.message, { role: "user", content: [{ type: "text", text: "ECHO three" }], timestamp: Date.now() });
+	const again = (await collect(handle.provider.streamSimple(fake, normalizeContext({ messages }), options))).at(-1);
+	assert.ok(again?.type === "done");
+	assert.match(messageText(again.message), /^ECHO\[sess-1\]<<<ECHO three>>>$/, "the first agent keeps its session and needs no history");
 });
 
 test("a prompt prepared before the agent restarted is not sent into another conversation's new session of the same id", async () => {
