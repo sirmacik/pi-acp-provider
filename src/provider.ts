@@ -76,7 +76,7 @@ import {
 	type PromptPart,
 	type SyncState,
 } from "./session-sync.ts";
-import { LiveTurn, createTurnLifecycle } from "./live-turn.ts";
+import { LiveTurn, createTurnLifecycle, type Continuation } from "./live-turn.ts";
 import { createPiToolBridge } from "./pi-tool-bridge.ts";
 import { conversation, messageKey, renderTranscript, tagged, userBlocks, type AcpContentBlock } from "./transcript.ts";
 
@@ -375,13 +375,26 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		if (live && !live.controller.signal.aborted && continuesLiveTurn(live, tail)) {
 			// WHY: claimed before the steering await, so an older request that resumes after a newer one
 			// attached ends itself instead of displacing the newer writer.
-			const continuation = {};
+			const continuation: Continuation = { previous: live.continuation, done: false };
 			live.continuation = continuation;
 			const isNewest = (): boolean => live.continuation === continuation;
 			syncOf(live)?.ownStamps.add(message.timestamp);
 			stream.push({ type: "start", partial: message });
-			await continueTurn(live, tail, isNewest);
-			if (!isNewest()) {
+			const aborted = await continueTurn(live, tail, isNewest, signal);
+			continuation.done = true;
+			if (aborted) {
+				// WHY: only this request was aborted. An older one still waiting on the same steering answer takes
+				// the turn back and goes on with it; the turn is cancelled only when no request is left to continue it.
+				if (isNewest()) {
+					let survivor = continuation.previous;
+					while (survivor?.done) survivor = survivor.previous;
+					live.continuation = survivor;
+				}
+				if (live.continuation !== undefined) {
+					writer.fail("aborted", "Request was aborted");
+					return;
+				}
+			} else if (!isNewest()) {
 				writer.fail("aborted", "A newer request continued this ACP turn.");
 				return;
 			}
@@ -499,7 +512,8 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 	 * Hands Pi's tool results to the agent's waiting MCP requests and delivers
 	 * the steering messages Pi queued after them.
 	 */
-	async function continueTurn(turn: LiveTurn, tail: readonly Message[], isNewest: () => boolean): Promise<void> {
+	/** Returns true when `signal` aborted it while it waited on a steering answer, before it handed anything over. */
+	async function continueTurn(turn: LiveTurn, tail: readonly Message[], isNewest: () => boolean, signal: AbortSignal | undefined): Promise<boolean> {
 		const state = syncOf(turn);
 		const results = tail.filter(
 			(candidate): candidate is ToolResultMessage => candidate.role === "toolResult" && turn.piCalls.has(candidate.toolCallId),
@@ -507,11 +521,15 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		// WHY: an older continuation's steering request may still be out with steers this tail carries too. They
 		// stay held meanwhile, so they are not sent twice; this one waits for the answer before it hands the tool
 		// results over, so the agent has the steer first, and if the agent refused it, falls back for them.
+		// WHY: a continuation aborted while it waits on a steering request stops waiting at once and lets the
+		// caller end it; the request itself goes on, and its own cleanup runs when it settles.
+		const waitFor = (steered: Promise<boolean>): Promise<boolean | undefined> => abortable(steered, signal).catch(() => undefined);
 		let refused: UserMessage[] = [];
 		const out = turn.steeringRequest;
 		if (out) {
-			const steered = await out.steered;
-			if (!isNewest()) return;
+			const steered = await waitFor(out.steered);
+			if (steered === undefined) return true;
+			if (!isNewest()) return false;
 			const inTail = new Set(tail.map(messageKey));
 			if (!steered) refused = out.steers.filter((steer) => inTail.has(messageKey(steer)) && !state?.delivered.has(messageKey(steer)));
 		}
@@ -530,13 +548,24 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		// The steer goes first, so the agent has it queued before it reads the tool results.
 		if (!steerDelivered && refused.length === 0 && turn.steering && turn.running) {
 			pendingSteers.hold(turn.key, steers);
-			const request = { steers, steered: steerOnce(turn, steerBlocks) };
+			// WARN: the answer is recorded and the shared request cleared when the request settles, not when this
+			// continuation resumes: it may be aborted meanwhile, and a request left out would wedge later continuations.
+			const request: NonNullable<LiveTurn["steeringRequest"]> = { steers, steered: Promise.resolve(false) };
+			request.steered = (async () => {
+				try {
+					const delivered = await steerOnce(turn, steerBlocks);
+					if (delivered) pendingSteers.deliver(turn.key, state, steerKeys);
+					return delivered;
+				} finally {
+					if (turn.steeringRequest === request) turn.steeringRequest = undefined;
+				}
+			})();
 			turn.steeringRequest = request;
-			steerDelivered = await request.steered;
-			if (turn.steeringRequest === request) turn.steeringRequest = undefined;
-			if (steerDelivered) pendingSteers.deliver(turn.key, state, steerKeys);
+			const delivered = await waitFor(request.steered);
 			// WHY: a newer request continued the turn meanwhile; it waited for this answer and handles this tail's results and steers.
-			if (!isNewest()) return;
+			if (delivered === undefined) return true;
+			if (!isNewest()) return false;
+			steerDelivered = delivered;
 		}
 		for (const [index, result] of results.entries()) {
 			const call = turn.piCalls.get(result.toolCallId);
@@ -561,13 +590,14 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			}
 			call.resolve(reply);
 		}
-		if (steerDelivered) return;
+		if (steerDelivered) return false;
 		pendingSteers.hold(turn.key, steers);
 		enqueuePrompt(turn, {
 			payload: { sessionId: turn.sessionId, prompt: steerBlocks },
 			commit: () => pendingSteers.deliver(turn.key, syncOf(turn), steerKeys),
 			steers: steerKeys,
 		});
+		return false;
 	}
 
 	/** Whether the agent took `blocks` as a steer of its running turn; a failed request counts as refused. */
@@ -575,7 +605,9 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		try {
 			return (await turn.acp.steer(turn.sessionId, blocks)) === "steered";
 		} catch (error) {
-			log?.(`${turn.agent.id}: _session/steering failed, falling back: ${errorMessage(error)}`);
+			try {
+				log?.(`${turn.agent.id}: _session/steering failed, falling back: ${errorMessage(error)}`);
+			} catch {}
 			return false;
 		}
 	}

@@ -887,6 +887,94 @@ for (const [label, refusal] of [
 	});
 }
 
+test("a logger that throws while reporting a failed steering request does not wedge the continuation", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const env = { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_STEER_GATE_REFUSAL: "error", FAKE_GATE_DIR: gateDir };
+	let thrown = 0;
+	const log = (message: string): void => {
+		if (/_session\/steering failed/.test(message) && thrown++ === 0) throw new Error("logger down");
+	};
+	const handle = makeProvider([agent({ env })], { log });
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const first = await step(handle, messages);
+	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const continued = collect(handle.provider.streamSimple(model(handle), normalizeContext({ tools: [echoTool], messages }), {}));
+	await until(() => existsSync(join(gateDir, "steer-arrived")), "the continuation's steer reaches the agent");
+	writeFileSync(join(gateDir, "steer-release"), "");
+	const last = (await within(continued, "the continuation to end", 5000)).at(-1);
+	assert.equal(thrown, 1, "the logger was asked to report the failed steering request");
+	assert.ok(last?.type === "done", `the continuation ends with ${last?.type}`);
+	assert.match(textOf(last.message), /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW[\s\S]*<\/user-message>>>>/);
+});
+
+test("aborting a continuation that waits on an older one's steering request ends only that one; the older one uses the answer", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const first = await step(handle, messages);
+	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const context = normalizeContext({ tools: [echoTool], messages });
+	const older = collect(handle.provider.streamSimple(model(handle), context, {}));
+	await until(() => existsSync(join(gateDir, "steer-arrived")), "the older continuation's steer reaches the agent");
+	const controller = new AbortController();
+	const newer = collect(handle.provider.streamSimple(model(handle), context, { signal: controller.signal }));
+	controller.abort();
+	try {
+		const newerLast = (await within(newer, "the aborted newer continuation to end while the steer is unanswered", 2000)).at(-1);
+		assert.ok(newerLast?.type === "error" && newerLast.reason === "aborted", `the newer continuation ends with ${newerLast?.type}`);
+	} finally {
+		writeFileSync(join(gateDir, "steer-release"), "");
+	}
+	const olderLast = (await within(older, "the older continuation to end once the steer is answered", 5000)).at(-1);
+	assert.ok(olderLast?.type === "done", `the older continuation ends with ${olderLast?.type}`);
+	assert.match(textOf(olderLast.message), /RESULT<<<echoed hi>>> STEERED<<<STEER-NOW>>>$/, "the turn was not cancelled and the steer was delivered once");
+});
+
+test("aborting the continuation that sent the steering request ends only that one; a newer one waiting uses the answer", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const first = await step(handle, messages);
+	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const context = normalizeContext({ tools: [echoTool], messages });
+	const controller = new AbortController();
+	const older = collect(handle.provider.streamSimple(model(handle), context, { signal: controller.signal }));
+	await until(() => existsSync(join(gateDir, "steer-arrived")), "the older continuation's steer reaches the agent");
+	const newer = collect(handle.provider.streamSimple(model(handle), context, {}));
+	controller.abort();
+	try {
+		const olderLast = (await within(older, "the aborted older continuation to end while the steer is unanswered", 2000)).at(-1);
+		assert.ok(olderLast?.type === "error" && olderLast.reason === "aborted", `the older continuation ends with ${olderLast?.type}`);
+	} finally {
+		writeFileSync(join(gateDir, "steer-release"), "");
+	}
+	const newerLast = (await within(newer, "the newer continuation to end once the steer is answered", 5000)).at(-1);
+	assert.ok(newerLast?.type === "done", `the newer continuation ends with ${newerLast?.type}`);
+	assert.match(textOf(newerLast.message), /RESULT<<<echoed hi>>> STEERED<<<STEER-NOW>>>$/, "the turn was not cancelled and the steer was delivered once");
+});
+
+test("aborting a continuation while its own steering request is out ends it before the agent answers", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const first = await step(handle, messages);
+	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const controller = new AbortController();
+	const continued = collect(handle.provider.streamSimple(model(handle), normalizeContext({ tools: [echoTool], messages }), { signal: controller.signal }));
+	await until(() => existsSync(join(gateDir, "steer-arrived")), "the continuation's steer reaches the agent");
+	controller.abort();
+	try {
+		const last = (await within(continued, "the aborted continuation to end while its steer is unanswered", 2000)).at(-1);
+		assert.ok(last?.type === "error" && last.reason === "aborted", `the continuation ends with ${last?.type}`);
+	} finally {
+		writeFileSync(join(gateDir, "steer-release"), "");
+	}
+});
+
 for (const [label, result] of [
 	["null", "null"],
 	["an unknown shape", '{"status":"ok"}'],

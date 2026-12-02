@@ -84,6 +84,12 @@ export type LiveTurnSetup = Pick<
 	"key" | "agent" | "modelId" | "acp" | "sessionId" | "instance" | "controller" | "native" | "steering" | "onRawUpdate"
 >;
 
+/** A Pi request continuing a live turn, linked to the one it took over from; `done` once it stopped waiting. */
+export interface Continuation {
+	readonly previous: Continuation | undefined;
+	done: boolean;
+}
+
 export class LiveTurn {
 	/** `turnKey(agent id, Pi's StreamOptions.sessionId or "")`: the turn's slot in `lives`, `claims`, `served` and `pendingSteers`. */
 	readonly key: string;
@@ -132,7 +138,7 @@ export class LiveTurn {
 	/** Told to the user when the turn ends in an error, after the error itself. */
 	notice: string | undefined = undefined;
 	/** A token of the newest Pi request continuing this turn: only that one may attach once its awaits resume. */
-	continuation: object | undefined = undefined;
+	continuation: Continuation | undefined = undefined;
 	/** The `_session/steering` request a continuation has out, and whether the agent took its steers. */
 	steeringRequest: { steers: readonly UserMessage[]; steered: Promise<boolean> } | undefined = undefined;
 
