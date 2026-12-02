@@ -129,6 +129,22 @@ test("own replies move the anchor, so later prompts carry only what follows them
 	assert.equal(state.first, messageKey(u1));
 });
 
+test("two users with the same timestamp and content length but different text are both delivered", () => {
+	const state = newSyncState("");
+	const u1 = user("left");
+	const u2: UserMessage = { role: "user", content: [{ type: "text", text: "rite" }], timestamp: u1.timestamp };
+	assert.notEqual(messageKey(u1), messageKey(u2));
+	assert.equal(messageKey(structuredClone(u1)), messageKey(u1), "a rebuilt copy keeps its identity");
+	const first = build(state, [u1]);
+	assert.deepEqual(texts(first), ["left"]);
+	const a1 = reply("answer");
+	streamed(state, first, a1);
+	const second = build(state, [u1, a1, u2, user("next")]);
+	assert.deepEqual(texts(second), ["rite", "next"]);
+	acceptAll(second);
+	assert.ok(state.delivered.has(messageKey(u2)));
+});
+
 test("with nothing new, a retried request sends its last user again", () => {
 	const state = newSyncState("");
 	const u1 = user("one");

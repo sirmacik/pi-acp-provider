@@ -7,6 +7,7 @@
  * another model, a rewritten branch), a plain-text transcript of that part.
  */
 
+import { createHash } from "node:crypto";
 import type { Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 
 /** An ACP prompt `ContentBlock`. */
@@ -21,14 +22,15 @@ export function conversation(messages: readonly Message[]): Message[] {
 	return messages.filter((message) => message.role !== "system");
 }
 
-/** Cheap identity of a message: role, timestamp and content size. */
+/**
+ * Identity of a message: role, timestamp and a digest of its content.
+ * WHY: Pi messages carry no id; a rebuilt copy of a message must match it, and two messages that differ
+ * only in text must not, or an undelivered user message counts as delivered.
+ */
 export function messageKey(message: Message): string {
 	const timestamp = "timestamp" in message ? message.timestamp : 0;
-	let size = 0;
-	const content = message.content;
-	if (typeof content === "string") size = content.length;
-	else for (const block of content) size += JSON.stringify(block).length;
-	return `${message.role}:${timestamp}:${size}`;
+	const digest = createHash("sha256").update(JSON.stringify(message.content)).digest("base64url");
+	return `${message.role}:${timestamp}:${digest}`;
 }
 
 /** User content as ACP blocks; images become a note when the agent cannot take them. */
