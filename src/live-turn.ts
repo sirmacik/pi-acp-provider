@@ -5,7 +5,7 @@ import { emptyToolContent, isFinalStatus, type AcpAgentInfo, type AcpSessionUpda
 import { PI_MCP_SERVER, type AcpAgentConfig } from "./config.ts";
 import { addUsage, failTurn, finishTurn, zeroUsage, type MessageWriter } from "./message-writer.ts";
 import type { McpCallResult } from "./mcp-server.ts";
-import { ACP_TOOL_NAME, compactInput, redactSecrets, type AcpToolArgs, type AcpToolState, type AwaitTool } from "./native-tools.ts";
+import { ACP_TOOL_NAME, compactInput, redactTitle, type AcpToolArgs, type AcpToolState, type AwaitTool } from "./native-tools.ts";
 import { MAX_STEER_REJECTIONS, noteStreamed, type PendingSteers, type SyncState } from "./session-sync.ts";
 
 /**
@@ -155,7 +155,7 @@ function createToolRenderer(append: (text: string) => void) {
 	const titles = new Map<string, string>();
 	return (update: Extract<AcpSessionUpdate, { type: "tool_call" | "tool_call_update" }>): void => {
 		// WHY: agents often title a shell call with its whole command line, credentials included.
-		if (update.title) titles.set(update.toolCallId, redactSecrets(update.title));
+		if (update.title) titles.set(update.toolCallId, redactTitle(update.title));
 		const title = titles.get(update.toolCallId) ?? "tool";
 		if (update.type === "tool_call") append(`\n⚙️ Executing [${title}]...\n`);
 		if (!isFinalStatus(update.status)) return;
@@ -274,7 +274,7 @@ export function createTurnLifecycle({ lives, claims, pendingSteers, syncOf, repo
 				const input = compactInput(event.rawInput);
 				entry.args = {
 					agent: turn.agent.id,
-					title: redactSecrets(entry.title ?? "tool"),
+					title: redactTitle(entry.title ?? "tool"),
 					...(event.kind ? { kind: event.kind } : {}),
 					...(event.locations?.length ? { locations: event.locations } : {}),
 					...(input !== undefined ? { input } : {}),
@@ -343,7 +343,7 @@ export function createTurnLifecycle({ lives, claims, pendingSteers, syncOf, repo
 					type: "toolCall",
 					id,
 					name: ACP_TOOL_NAME,
-					arguments: (entry.args ?? { agent: turn.agent.id, title: redactSecrets(entry.title ?? "tool") }) as unknown as ToolCall["arguments"],
+					arguments: (entry.args ?? { agent: turn.agent.id, title: redactTitle(entry.title ?? "tool") }) as unknown as ToolCall["arguments"],
 				});
 			}
 		};

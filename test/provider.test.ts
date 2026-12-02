@@ -16,7 +16,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import { createAcpProvider, type AcpProviderOptions, type AcpProviderHandle } from "../src/provider.ts";
 import { AGENT_PRESETS, type AcpAgentConfig } from "../src/config.ts";
-import { compactInput, createAcpToolDefinition, redactSecrets, toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
+import { compactInput, createAcpToolDefinition, redactSecrets, redactTitle, toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
 import { emptyToolContent, parseSessionUpdate } from "../src/acp.ts";
 import { LiveTurn, createTurnLifecycle } from "../src/live-turn.ts";
 import { PendingSteers } from "../src/session-sync.ts";
@@ -1623,12 +1623,109 @@ test("native tools: redaction stays linear when quoted values span, chain or nev
 		"Bearer api_key= ".repeat(5_000),
 		'"Cookie:'.repeat(8_000),
 		"Cookie: x\n".repeat(7_000),
+		"Cookie: a'b\n".repeat(20_000),
+		`Cookie: x\n${"a'".repeat(60_000)}`,
+		`Cookie: ${"é'\"".repeat(30_000)}`,
+		`Cookie: a'${" 'b".repeat(40_000)}`,
+		`${"Cookie: a'\n".repeat(20_000)}b'`,
 	]) {
 		const started = performance.now();
 		redactSecrets(text);
 		const elapsed = performance.now() - started;
 		assert.ok(elapsed < 1000, `redacting ${text.length} characters took ${Math.round(elapsed)} ms`);
 	}
+});
+
+test("native tools: redaction takes linear time on a bearer token that starts with a run of hyphens", () => {
+	// WHY: checking "only hyphens so far" by rescanning the token's prefix at each key inside it took seconds here.
+	const text = `Bearer ${"-".repeat(86_000)}${"token==".repeat(14_000)}`;
+	const started = performance.now();
+	redactSecrets(text);
+	const elapsed = performance.now() - started;
+	assert.ok(elapsed < 500, `redacting ${text.length} characters took ${Math.round(elapsed)} ms`);
+});
+
+test("native tools: a padded bearer token and the spaced word after it are both redacted", () => {
+	// WHY: `token= --verbose` may be a padded token and a flag or a key and its value, and a short lowercase
+	// value has the shape of a flag, so neither part is left visible.
+	assert.equal(redactSecrets("Bearer token= --verbose"), "Bearer [redacted]");
+	assert.equal(redactSecrets("Bearer token= --abcdef"), "Bearer [redacted]");
+	assert.equal(redactSecrets("Bearer --token= --abcdef x"), "Bearer [redacted] x");
+	assert.equal(redactSecrets("password=Bearer token= --abcdef"), "password=[redacted]");
+	assert.equal(redactSecrets("curl -H 'Authorization: x' -d Bearer api_key= --json"), "curl -H 'Authorization: [redacted]' -d Bearer [redacted]");
+});
+
+test("native tools: a spaced word after a key that starts a bearer token is still redacted as its value", () => {
+	assert.equal(redactSecrets("Bearer token= secret"), "Bearer [redacted]");
+	assert.equal(redactSecrets("Bearer api_key= abc def"), "Bearer [redacted] def");
+	assert.equal(redactSecrets("Bearer token= -SYNTHETIC"), "Bearer [redacted]");
+	assert.equal(redactSecrets("Bearer token= --SYNTHETIC x"), "Bearer [redacted] x");
+	assert.equal(redactSecrets("Bearer token= --dry-run x"), "Bearer [redacted] x");
+	assert.equal(redactSecrets("Bearer token= --abcdef=="), "Bearer [redacted]");
+	assert.equal(redactSecrets("Bearer token= --abcdef== x"), "Bearer [redacted] x");
+	assert.equal(redactSecrets(`Bearer token= --${"a".repeat(40)}`), "Bearer [redacted]");
+	assert.equal(redactSecrets("Bearer token= Bearer SYNTHETIC x"), "Bearer token= [redacted] x");
+});
+
+test("native tools: a credential that starts after a bearer token's key is redacted on its own", () => {
+	assert.equal(redactSecrets("Bearer token=\nCookie: SYNTHETIC"), "Bearer token=\nCookie: [redacted]");
+	assert.equal(redactSecrets('Bearer token=\npassword="SYNTHETIC"'), 'Bearer token=\npassword="[redacted]"');
+	assert.equal(redactSecrets("Bearer token= api_key=SYNTHETIC x"), "Bearer token= [redacted] x");
+	assert.equal(redactSecrets("Bearer token=\nSYNTHETIC x"), "Bearer [redacted] x");
+});
+
+test("native tools: a literal apostrophe in an unquoted header value does not erase later lines", () => {
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nnext step"), "Cookie: [redacted]\nnext step");
+	assert.equal(redactSecrets("Cookie: name=Ő'Reilly\nnext step"), "Cookie: [redacted]\nnext step");
+	assert.equal(redactSecrets("Cookie: name=O'Reilly; x=Ő'Brien\nnext step"), "Cookie: [redacted]\nnext step");
+	assert.equal(redactSecrets('Authorization: Basic ab"c\nHost: h'), "Authorization: [redacted]\nHost: h");
+});
+
+test("native tools: a later, unrelated quote does not close a header's literal apostrophe", () => {
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nnext step\necho 'hi'"), "Cookie: [redacted]\nnext step\necho 'hi'");
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nit's fine"), "Cookie: [redacted]\nit's fine");
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nnext\n'quoted'"), "Cookie: [redacted]\nnext\n'quoted'");
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nnext\nx = 'a'"), "Cookie: [redacted]\nnext\nx = 'a'");
+});
+
+test("native tools: a title cut before a header value's closing quote is redacted to the cut", () => {
+	const title = redactTitle(`Cookie: a"x\n${"SYNTHETICSECRET".repeat(400)}"\nnext`);
+	assert.equal(title, "Cookie: [redacted]");
+	assert.equal(redactTitle("Cookie: name=O'Reilly\nnext step"), "Cookie: [redacted]\nnext step", "an uncut title keeps its apostrophe literal");
+});
+
+test("native tools: a quote that opens a header value mid-word still takes its continuation lines", () => {
+	assert.equal(redactSecrets('Cookie: a"x\ny"\nnext'), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets('X-Api-Key: k"a\nb"'), "X-Api-Key: [redacted]");
+	assert.equal(redactSecrets("Cookie: é'x\ny'\nnext"), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets('Cookie: a"x\ny "'), "Cookie: [redacted]");
+	assert.equal(redactSecrets('Cookie: a"x\nSYNTHETIC y "\nnext'), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC '\nnext"), "Cookie: [redacted]\nnext");
+	// WHY: a closing quote after a word and before a space reads like a possessive (`students' work`) but is kept
+	// as a close: taking it for an apostrophe would leave a real value of this shape visible.
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC more' tail\nnext"), "Cookie: [redacted]\nnext");
+});
+
+test("native tools: a header value's closing quote after a space and before a separator still closes it", () => {
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC ';\nnext"), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC ', y\nnext"), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets('Cookie: a"x\nSYNTHETIC ")\nnext'), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC ']}&\nnext"), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nnext\necho '-n' '$HOME'"), "Cookie: [redacted]\nnext\necho '-n' '$HOME'");
+});
+
+test("native tools: a long tool title is cut before it is redacted and saved", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "LONGTITLE go");
+	assert.ok(finals[0]?.type === "done");
+	const title = (results[0]?.args as { title: string }).title;
+	assert.equal(title, `echo ${"a".repeat(3_995)}…`);
+});
+
+test("inline tools: a long tool title is cut before it is written into the reply", async () => {
+	const last = await lastEvent(makeProvider(), "LONGTITLE go");
+	assert.ok(last?.type === "done");
+	assert.match(messageText(last.message), new RegExp(`Executing \\[echo a{3995}…\\]`));
 });
 
 test("native tools: redaction takes linear time on long runs of word characters", () => {

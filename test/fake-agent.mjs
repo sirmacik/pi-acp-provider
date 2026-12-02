@@ -34,6 +34,7 @@
  *                   two-line value), emptycookie (password= with no value before a Cookie line whose
  *                   quoted value spans two lines) or emptybasic (password= with no value before an
  *                   Authorization: Basic line)
+ *   - "LONGTITLE"   titles tool call "t1" with a 20,005-character command line
  *   - "HOLD"        holds tool call "t1" in progress until the file FAKE_GATE_DIR/release exists
  *                   (up to 10s; past that the reply starts "HOLD-TIMEOUT"), then goes on as usual
  *   - "UNFINISHED"  reports tool call "u1" in progress with output "building...", and after 200ms
@@ -646,7 +647,9 @@ async function handlePrompt(message) {
 			toolCallId: "t1",
 			title: text.includes("SECRETINPUT")
 				? "curl -H 'Authorization: Bearer sk-live-123' https://api.test/v1"
-				: pem ?? "grep for secrets",
+				: text.includes("LONGTITLE")
+					? `echo ${"a".repeat(20_000)}`
+					: pem ?? "grep for secrets",
 			kind: "search",
 			status: "pending",
 			...(pem ? { rawInput: { command: pem } } : {}),

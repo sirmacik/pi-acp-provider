@@ -55,6 +55,7 @@ export type AwaitTool = (
 ) => Promise<AcpToolState>;
 
 const MAX_INPUT_CHARS = 4000;
+const MAX_TITLE_CHARS = 4000;
 const MAX_OUTPUT_CHARS = 64_000;
 const COLLAPSED_LINES = 12;
 
@@ -118,16 +119,64 @@ function quotedEnd(text: string, open: number): number {
 	return -1;
 }
 
-/** End of a header value on its own line: the line, with any quoted part in it whole, even across lines. */
-function headerEnd(text: string, from: number): number {
+/** A letter, digit, mark or `_` in any script: what a quote right after it is part of (`O'Reilly`, `Ő'Brien`). */
+const WORD_CHAR = /[\p{L}\p{M}\p{N}_]/u;
+
+/** Index of the next unescaped quote after `open` of the same style, or -1 when none follows. */
+function nextQuote(text: string, open: number): number {
+	for (let index = open + 1; index < text.length; index++) {
+		if (text[index] === "\\") index++;
+		else if (text[index] === text[open]) return index;
+	}
+	return -1;
+}
+
+/** What a quoted value plausibly starts with: a word, an option, a variable or a path (`'hi'`, `'-n'`, `'$HOME'`, `'/tmp'`). */
+const QUOTED_START = /[\p{L}\p{M}\p{N}_$/~-]/u;
+
+/**
+ * Whether the quote at `at` can close a value: it does not open one (`echo 'hi'`) and is not inside a word (`it's`).
+ * WHY: a quote after whitespace opens a value only when what follows can start one; before a separator or closing
+ * bracket (`y ';`, `y '),`) it closes, since taking it for an opening quote would leave the lines it closes visible.
+ */
+function canClose(text: string, at: number): boolean {
+	const before = text[at - 1] ?? "\n";
+	const after = text[at + 1] ?? "";
+	const opens = /\s/.test(before) && QUOTED_START.test(after);
+	const inWord = WORD_CHAR.test(before) && WORD_CHAR.test(after);
+	return !opens && !inWord;
+}
+
+/**
+ * End of a header value on its own line: the line, with any quoted part in it whole, even across lines.
+ * WHY: a quote right after a word character may be a literal apostrophe (`name=O'Reilly`) or a quote that opens
+ * a value mid-word (`key"a` and `b"` on the next line). It is taken as a quote whenever the next quote of its
+ * style could close it, so a value is never cut short; that next quote cannot close it only when it opens
+ * something (after a space or a line start, with text right after it: `echo 'hi'`) or sits inside a word
+ * (`it's`). A quote elsewhere that never closes runs to the end, as in `quotedEnd`; so does a mid-word one in
+ * `cut` text, whose closing quote may have been cut off. Each mid-word quote is scanned only up to the next
+ * quote of its style, so the scans do not overlap and the pass stays linear.
+ */
+function headerEnd(text: string, from: number, cut: boolean): number {
 	let index = from;
 	while (index < text.length && text[index] !== "\n" && text[index] !== "\r") {
-		if (text[index] !== '"' && text[index] !== "'") index++;
-		else {
+		const char = text[index]!;
+		if (char !== '"' && char !== "'") {
+			index++;
+			continue;
+		}
+		if (index === from || !WORD_CHAR.test(text[index - 1]!)) {
 			const close = quotedEnd(text, index);
 			if (close === -1) return text.length;
 			index = close + 1;
+			continue;
 		}
+		const close = nextQuote(text, index);
+		if (close === -1) {
+			if (cut) return text.length;
+			index++;
+		} else if (canClose(text, close)) index = close + 1;
+		else index++;
 	}
 	return index;
 }
@@ -144,19 +193,33 @@ function stickyEnd(pattern: RegExp, text: string, from: number): number | undefi
  * token after only hyphens, so they stay and no token is taken.
  * WHY: a key with no value after it (`fixturetoken=`, `xtoken==`) is the token's own padding, not a credential;
  * so is a key inside the token with a bare word after a space (`abctoken= --host`): only a quoted value, or a
- * key that starts the token, makes a spaced `=` an assignment.
- * Each start test reads at most a key name and the whitespace around its `=`, so this stays linear.
+ * key that starts the token, makes a spaced `=` an assignment. A key that starts the token with a spaced bare word
+ * after it (`token= secret`, `token= --verbose`) may be a padded token or a key and its value, so the token runs
+ * through that word and both are redacted; a scheme word or another credential's start there (`token= Bearer x`,
+ * `token=` then `Cookie: x`) is left to the main scan.
+ * Each start test reads at most a key name and the whitespace around its `=`, and whether the token is only
+ * hyphens so far is tracked as the scan goes rather than rescanned, so this stays linear.
  */
 function tokenEnd(text: string, from: number): number {
 	const end = stickyEnd(BEARER_TOKEN, text, from);
 	if (end === undefined) return from;
+	let leading = true;
 	for (let index = from; index < end; index++) {
-		const valueStart = stickyEnd(CREDENTIAL_AT, text, index);
-		if (valueStart === undefined) continue;
+		if (index > from && text[index - 1] !== "-") leading = false;
+		CREDENTIAL_AT.lastIndex = index;
+		const start = CREDENTIAL_AT.exec(text);
+		if (!start) continue;
+		const valueStart = index + start[0].length;
 		const value = text[valueStart] ?? "";
-		const leading = /^-*$/.test(text.slice(from, index));
 		if (!VALUE_AT.test(value)) continue;
-		if (/\s/.test(text[valueStart - 1]!) && !leading && value !== '"' && value !== "'") continue;
+		const spacedBare = /\s/.test(text[valueStart - 1]!) && value !== '"' && value !== "'";
+		if (spacedBare && !leading) continue;
+		// WARN: a word that starts another credential (`token=` then `Cookie: x` on the next line) is left to the
+		// main scan, which redacts that credential's value; taking it as this token's would leave the value visible.
+		const separate = stickyEnd(SCHEME, text, valueStart) !== undefined || stickyEnd(CREDENTIAL_AT, text, valueStart) !== undefined;
+		if (spacedBare && start.groups?.assignment !== undefined && !separate) {
+			return stickyEnd(BARE_VALUE, text, valueStart) ?? valueStart;
+		}
 		return leading ? from : index;
 	}
 	return end;
@@ -183,6 +246,11 @@ function schemeEnd(text: string, from: number): number | undefined {
  * scan is consumed, so the pass stays linear.
  */
 export function redactSecrets(text: string): string {
+	return redact(text, false);
+}
+
+/** `redactSecrets`, for text that may have been `cut` short, so a quote left open may have lost its closing one. */
+function redact(text: string, cut: boolean): string {
 	let redacted = "";
 	let copied = 0;
 	SECRET_START.lastIndex = 0;
@@ -194,7 +262,7 @@ export function redactSecrets(text: string): string {
 		if (groups.quotedHeader !== undefined) {
 			const close = quotedEnd(text, match.index);
 			end = close === -1 ? text.length : close;
-		} else if (groups.header !== undefined) end = headerEnd(text, valueStart);
+		} else if (groups.header !== undefined) end = headerEnd(text, valueStart, cut);
 		else if (groups.bearer !== undefined) {
 			const token = tokenEnd(text, valueStart);
 			end = token === valueStart ? undefined : token;
@@ -221,6 +289,15 @@ export function redactSecrets(text: string): string {
 		SECRET_START.lastIndex = end;
 	}
 	return redacted + text.slice(copied);
+}
+
+/**
+ * A tool title for the transcript and the reply: cut to a bounded length, then redacted like an input.
+ * WHY: unlike an input, a title is kept whatever its size, so the cut bounds the redaction's cost on any title.
+ */
+export function redactTitle(title: string): string {
+	const cut = title.length > MAX_TITLE_CHARS;
+	return redact(cut ? `${title.slice(0, MAX_TITLE_CHARS)}…` : title, cut);
 }
 
 /**
