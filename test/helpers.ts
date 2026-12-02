@@ -8,3 +8,16 @@ export async function until(condition: () => boolean, what: string, ms = 5000): 
 		await new Promise((resolve) => setTimeout(resolve, 10));
 	}
 }
+
+/** Resolves with `promise`'s value; fails once `ms` of wall-clock time have passed without it. */
+export async function within<T>(promise: Promise<T>, what: string, ms = 5000): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	const deadline = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new assert.AssertionError({ message: `timed out after ${ms}ms waiting for ${what}` })), ms);
+	});
+	try {
+		return await Promise.race([promise, deadline]);
+	} finally {
+		clearTimeout(timer);
+	}
+}

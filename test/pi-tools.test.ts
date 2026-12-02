@@ -20,7 +20,7 @@ import { request as httpRequest, type IncomingMessage } from "node:http";
 import { once } from "node:events";
 import { connect } from "node:net";
 import { createInterface } from "node:readline";
-import { until } from "./helpers.ts";
+import { until, within } from "./helpers.ts";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -1549,12 +1549,12 @@ async function bridgeHarness(t: TestContext, transport: "http" | "stdio" = "http
 	const lives = new Map<string, LiveTurn>();
 	const claims = new Map<string, AbortController>();
 	const dispatched: { turn: LiveTurn; id: string }[] = [];
-	let onLookup: (() => void) | undefined;
+	let lookups = 0;
 	const bridge = createPiToolBridge({
 		lives,
 		claims,
 		isCurrent: () => {
-			onLookup?.();
+			lookups++;
 			return true;
 		},
 		syncOf: () => undefined,
@@ -1611,29 +1611,32 @@ async function bridgeHarness(t: TestContext, transport: "http" | "stdio" = "http
 		live.accepting = true;
 		return live;
 	};
-	/** Resolves on the bridge's next turn lookup, which admits an MCP request; after 1 s without one, anyway. */
-	const lookedUp = () =>
-		Promise.race([new Promise<void>((resolve) => (onLookup = () => ((onLookup = undefined), resolve()))), sleep(1000)]);
+	/** Notes the lookups so far; the returned wait resolves on the next one, which admits an MCP request, and fails after 2 s without one. */
+	const lookedUp = () => {
+		const before = lookups;
+		return () => until(() => lookups > before, "the bridge to look up the turn that admits the call", 2000);
+	};
 	return { bridge, config, context, lives, dispatched, bind, turn, lookedUp };
 }
 
-/** Starts an HTTP tools/call of echo and sends all of its body but the last bytes; `finish` sends them. */
-function partialCall(url: string, headers: Record<string, string>) {
+/**
+ * Starts an HTTP tools/call of echo and sends all of its body but the last bytes; `finish` sends them, and
+ * `reply` waits for the answer from when it is called.
+ */
+function partialCall(t: TestContext, url: string, headers: Record<string, string>) {
 	const body = JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "echo", arguments: { text: "hi" } } });
 	const request = httpRequest(url, { method: "POST", headers });
 	request.on("error", () => {});
+	t.after(() => request.destroy());
 	type Reply = { result: { content: { text: string }[]; isError?: boolean } };
 	const answered = once(request, "response").then(async ([response]) => {
 		let text = "";
 		for await (const chunk of response as IncomingMessage) text += chunk;
 		return JSON.parse(text) as Reply;
 	});
-	const reply = Promise.race([
-		answered,
-		sleep(2000).then((): Reply => ({ result: { content: [{ text: "no reply within 2000ms" }], isError: true } })),
-	]);
+	answered.catch(() => {});
 	request.write(body.slice(0, -5));
-	return { reply, finish: () => request.end(body.slice(-5)) };
+	return { reply: () => within(answered, "the HTTP tool call's reply", 2000), finish: () => request.end(body.slice(-5)) };
 }
 
 test("an HTTP tool call admitted during one turn is refused once a later turn of the session runs", async (t) => {
@@ -1642,11 +1645,11 @@ test("an HTTP tool call admitted during one turn is refused once a later turn of
 	const endpoint = await harness.bind("conv", "s1");
 	harness.lives.set("conv", harness.turn("conv", "s1"));
 	const admitted = harness.lookedUp();
-	const call = partialCall(endpoint.url, endpoint.headers);
-	await admitted;
+	const call = partialCall(t, endpoint.url, endpoint.headers);
+	await admitted();
 	harness.lives.set("conv", harness.turn("conv", "s1"));
 	call.finish();
-	const reply = await call.reply;
+	const reply = await call.reply();
 	assert.equal(reply.result.isError, true);
 	assert.match(reply.result.content[0]?.text ?? "", /not running a turn/);
 	assert.deepEqual(harness.dispatched, [], "the call never reaches the later turn");
@@ -1659,18 +1662,22 @@ test("an HTTP tool call admitted and completed during one turn runs in that turn
 	const live = harness.turn("conv", "s1");
 	harness.lives.set("conv", live);
 	const admitted = harness.lookedUp();
-	const call = partialCall(endpoint.url, endpoint.headers);
-	await admitted;
+	const call = partialCall(t, endpoint.url, endpoint.headers);
+	await admitted();
 	call.finish();
-	for (let waited = 0; harness.dispatched.length === 0 && waited < 2000; waited += 10) await sleep(10);
+	await until(() => harness.dispatched.length > 0, "the call to be dispatched to its turn", 2000);
 	assert.equal(harness.dispatched[0]?.turn, live);
 	live.piCalls.get(harness.dispatched[0]!.id)?.resolve({ content: [{ type: "text", text: "ran" }] });
-	assert.equal((await call.reply).result.content[0]?.text, "ran");
+	assert.equal((await call.reply()).result.content[0]?.text, "ran");
 });
 
-/** Authenticates on the stdio relay socket and sends all of an echo tools/call line but its last bytes; `finish` sends them. */
-async function partialStdioCall(socketPath: string, hello: object) {
+/**
+ * Authenticates on the stdio relay socket and sends all of an echo tools/call line but its last bytes; `finish`
+ * sends them, and `reply` waits for the answer from when it is called.
+ */
+async function partialStdioCall(t: TestContext, socketPath: string, hello: object) {
 	const socket = connect(socketPath);
+	t.after(() => socket.destroy());
 	await once(socket, "connect");
 	socket.on("error", () => {});
 	type Reply = { result: { content: { text: string }[]; isError?: boolean } };
@@ -1679,13 +1686,12 @@ async function partialStdioCall(socketPath: string, hello: object) {
 			.on("line", (line) => resolve(JSON.parse(line) as Reply))
 			.on("error", () => {}),
 	);
-	const reply = Promise.race([
-		answered,
-		sleep(2000).then((): Reply => ({ result: { content: [{ text: "no reply within 2000ms" }], isError: true } })),
-	]).finally(() => socket.destroy());
 	const line = `${JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "echo", arguments: { text: "hi" } } })}\n`;
 	socket.write(`${JSON.stringify(hello)}\n${line.slice(0, -5)}`);
-	return { reply, finish: () => socket.write(line.slice(-5)) };
+	return {
+		reply: () => within(answered, "the stdio tool call's reply", 2000).finally(() => socket.destroy()),
+		finish: () => socket.write(line.slice(-5)),
+	};
 }
 
 test("a stdio tool call whose line starts during one turn is refused once a later turn of the session runs", async (t) => {
@@ -1694,11 +1700,11 @@ test("a stdio tool call whose line starts during one turn is refused once a late
 	const endpoint = await harness.bind("conv", "s1");
 	harness.lives.set("conv", harness.turn("conv", "s1"));
 	const admitted = harness.lookedUp();
-	const call = await partialStdioCall(endpoint.socketPath, endpoint.hello);
-	await admitted;
+	const call = await partialStdioCall(t, endpoint.socketPath, endpoint.hello);
+	await admitted();
 	harness.lives.set("conv", harness.turn("conv", "s1"));
 	call.finish();
-	const reply = await call.reply;
+	const reply = await call.reply();
 	assert.equal(reply.result.isError, true);
 	assert.match(reply.result.content[0]?.text ?? "", /not running a turn/);
 	assert.deepEqual(harness.dispatched, [], "the call never reaches the later turn");
@@ -1711,13 +1717,13 @@ test("a stdio tool call started and completed during one turn runs in that turn"
 	const live = harness.turn("conv", "s1");
 	harness.lives.set("conv", live);
 	const admitted = harness.lookedUp();
-	const call = await partialStdioCall(endpoint.socketPath, endpoint.hello);
-	await admitted;
+	const call = await partialStdioCall(t, endpoint.socketPath, endpoint.hello);
+	await admitted();
 	call.finish();
-	for (let waited = 0; harness.dispatched.length === 0 && waited < 2000; waited += 10) await sleep(10);
+	await until(() => harness.dispatched.length > 0, "the call to be dispatched to its turn", 2000);
 	assert.equal(harness.dispatched[0]?.turn, live);
 	live.piCalls.get(harness.dispatched[0]!.id)?.resolve({ content: [{ type: "text", text: "ran" }] });
-	assert.equal((await call.reply).result.content[0]?.text, "ran");
+	assert.equal((await call.reply()).result.content[0]?.text, "ran");
 });
 
 test("served tool lists are dropped once no request, turn or MCP session refers to them, and on dispose", async (t) => {
