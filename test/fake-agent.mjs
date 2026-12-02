@@ -65,6 +65,14 @@
  *   - FAKE_MCP_CANCEL=1  cancels that MCP call after 50ms (`notifications/cancelled`) and ends the
  *                   turn with "AGENT-WENT-ON CALL<<<what the call returned>>>"
  *   - FAKE_MCP_GIVEUP=1  ends the turn after 50ms without waiting for the call
+ *   - FAKE_MCP_DISCONNECT=1  once FAKE_GATE_DIR/disconnect exists, closes the MCP connection of that
+ *                   call (stdio: the relay exits; http: the request is aborted), and once
+ *                   FAKE_GATE_DIR/release exists ends the turn with "DISCONNECTED CALL<<<...>>>", or with
+ *                   "DISCONNECTED STILL-PENDING" when the call had not settled 1s after the disconnect
+ *                   ("GATE-TIMEOUT" when a gate file never came)
+ *   - "WATCHTOOLS"  lists the session's Pi tools over one stdio MCP connection kept across prompts;
+ *                   a later WATCHTOOLS first waits (up to 2s) for notifications/tools/list_changed.
+ *                   Replies "LISTCHANGED<<<notification methods>>> TOOLS<<<names>>>"
  *   - FAKE_CANCEL_LAG=<ms>  after session/cancel, sends a chunk "LATE-CHUNK", a command list
  *                   with only "late", a permission request and an MCP echo call, waits <ms>, then answers `cancelled`; the next
  *                   ECHO adds "LAG<<<permission=<outcome>;mcp=<rejected|accepted:...|none>>>>"
@@ -186,6 +194,8 @@ let cancelledPermission = null;
 let lastCall = null;
 const sessionParams = new Map();
 const steered = [];
+/** WATCHTOOLS: each session's MCP connection kept across prompts, with the next request id. */
+const watchers = new Map();
 
 /**
  * A tiny MCP client for one ACP McpServer entry: `request` resolves with the JSON-RPC response,
@@ -198,12 +208,14 @@ async function openMcp(server) {
 		const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
 		for (const header of server.headers ?? []) headers[header.name] = header.value;
 		let mcpSession = null;
+		const connection = new AbortController();
 		const post = async (body) => {
 			try {
 				const response = await fetch(server.url, {
 					method: "POST",
 					headers: mcpSession ? { ...headers, "mcp-session-id": mcpSession } : headers,
 					body: JSON.stringify(body),
+					signal: connection.signal,
 				});
 				mcpSession = response.headers.get("mcp-session-id") ?? mcpSession;
 				if (response.status === 202) return null;
@@ -217,15 +229,19 @@ async function openMcp(server) {
 			request: (id, method, params) => post({ jsonrpc: "2.0", id, method, params }),
 			notify: (method, params) => post({ jsonrpc: "2.0", method, params }),
 			close() {},
+			disconnect: () => connection.abort(),
+			notifications: [],
 		};
 	} else {
 		const env = { ...process.env };
 		for (const entry of server.env ?? []) env[entry.name] = entry.value;
 		const child = spawn(server.command, server.args, { env, stdio: ["pipe", "pipe", "inherit"] });
 		const waiters = new Map();
+		const notifications = [];
 		let closed = false;
 		createInterface({ input: child.stdout }).on("line", (line) => {
 			const message = JSON.parse(line);
+			if (message.id === undefined && typeof message.method === "string") notifications.push(message.method);
 			waiters.get(message.id)?.(message);
 			waiters.delete(message.id);
 		});
@@ -248,6 +264,8 @@ async function openMcp(server) {
 						}),
 			notify: (method, params) => write({ jsonrpc: "2.0", method, params }),
 			close: () => child.kill(),
+			disconnect: () => child.kill(),
+			notifications,
 		};
 	}
 	await client.request(1, "initialize", init);
@@ -430,6 +448,21 @@ async function handlePrompt(message) {
 		update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(sessionParams.get(sessionId) ?? null) } });
 		return turn.finish("end_turn");
 	}
+	if (text.includes("WATCHTOOLS")) {
+		const server = (sessionParams.get(sessionId)?.mcpServers ?? []).find((entry) => entry.name === "pi");
+		let watcher = watchers.get(sessionId);
+		if (!watcher && server) {
+			watcher = { client: await openMcp(server), nextId: 10 };
+			watchers.set(sessionId, watcher);
+		} else if (watcher) {
+			for (let waited = 0; watcher.client.notifications.length === 0 && waited < 2000; waited += 10) await sleep(10);
+		}
+		const list = watcher ? await watcher.client.request(watcher.nextId++, "tools/list", {}) : { result: { tools: [] } };
+		const names = (list.result?.tools ?? []).map((entry) => entry.name).join(",");
+		const changed = watcher ? watcher.client.notifications.splice(0).join(",") : "";
+		update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `LISTCHANGED<<<${changed}>>> TOOLS<<<${names}>>>` } });
+		return turn.finish("end_turn");
+	}
 	const mcpMatch = /MCPCALL:([\w-]+):(\{.*?\})(?:$|\s)/.exec(text);
 	if (mcpMatch) {
 		const [, tool, json] = mcpMatch;
@@ -461,6 +494,17 @@ async function handlePrompt(message) {
 		}
 		const { client, tools, result: pending } = await startMcpCall(server, tool, args);
 		lastCall = { answer: pending.then(callText), cancelSeen: turn.cancelSeen };
+		if (process.env.FAKE_MCP_DISCONNECT === "1") {
+			// WHY: the test opens each gate once it has seen the provider's state, so no step depends on timing.
+			const opened = await gate("disconnect");
+			client.disconnect();
+			const settled = await Promise.race([pending, sleep(1000).then(() => null)]);
+			const released = opened && (await gate("release"));
+			const text = !released ? "GATE-TIMEOUT" : settled === null ? "DISCONNECTED STILL-PENDING" : `DISCONNECTED CALL<<<${callText(settled)}>>>`;
+			update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "m1", status: "failed" });
+			update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+			return turn.finish("end_turn");
+		}
 		if (process.env.FAKE_MCP_CANCEL === "1" || process.env.FAKE_MCP_GIVEUP === "1") {
 			// WHY: long enough for the provider to hand the call to Pi before the agent stops waiting.
 			await sleep(50);

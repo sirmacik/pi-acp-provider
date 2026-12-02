@@ -1,6 +1,7 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +11,8 @@ import { Type } from "typebox";
 import { createAcpProvider, piToolRef, type AcpProviderHandle, type AcpProviderOptions } from "../src/provider.ts";
 import type { AcpAgentConfig } from "../src/config.ts";
 import { toToolResult } from "../src/native-tools.ts";
-import { flattenRootCombinators, toMcpTool } from "../src/mcp-server.ts";
+import { PiMcpServer, flattenRootCombinators, toMcpTool } from "../src/mcp-server.ts";
+import { LiveTurn } from "../src/live-turn.ts";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -144,6 +146,128 @@ for (const [knob, label, call] of [
 		assert.match(textOf(last), call);
 	});
 }
+
+/** An MCP `tools/call` the server started: its abort controller, and the promise of its JSON-RPC reply. */
+interface SpiedCall {
+	controller: AbortController;
+	reply: Promise<object | null>;
+}
+
+/**
+ * Spies on what the provider keeps private: every LiveTurn it registers, and every MCP `tools/call` its
+ * server starts. The mocks are restored when `t` ends.
+ */
+function spyOnMcpCalls(t: TestContext): { turns: LiveTurn[]; calls: SpiedCall[] } {
+	const turns: LiveTurn[] = [];
+	const calls: SpiedCall[] = [];
+	const set = Map.prototype.set;
+	// WHY: `lives.set` is the only place a LiveTurn is stored, and no handle exposes it.
+	t.mock.method(Map.prototype, "set", function (this: Map<unknown, unknown>, key: unknown, value: unknown) {
+		if (value instanceof LiveTurn && !turns.includes(value)) turns.push(value);
+		return set.call(this, key, value);
+	});
+	type Dispatch = (...args: unknown[]) => Promise<object | null>;
+	const server = PiMcpServer.prototype as unknown as { dispatch: Dispatch };
+	const dispatch = server.dispatch;
+	// WHY: `dispatch` adds a call's controller to `inflight` (its fourth argument) under the request id before its first await.
+	t.mock.method(server, "dispatch", function (this: unknown, ...args: unknown[]) {
+		const reply = dispatch.apply(this, args);
+		const message = args[0] as { method?: unknown; id?: unknown };
+		const controller = (args[3] as Map<unknown, AbortController>).get(message.id);
+		if (message.method === "tools/call" && controller) calls.push({ controller, reply });
+		return reply;
+	});
+	return { turns, calls };
+}
+
+/** The reply the provider's MCP server gives `call`; fails when it has not settled within `ms`. */
+async function settledReply(call: SpiedCall | undefined, ms = 2000): Promise<unknown> {
+	assert.ok(call, "the agent made an MCP call");
+	let timer: NodeJS.Timeout | undefined;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new Error(`the provider's MCP dispatch did not settle within ${ms}ms`)), ms);
+	});
+	try {
+		return await Promise.race([call.reply, timeout]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** WARN: `cancelled` holds only when the abort wins; an ending turn may answer the call first instead. */
+function assertCallsSettled(turns: readonly LiveTurn[], calls: readonly SpiedCall[], cancelled: boolean): void {
+	assert.equal(calls.length, 1, "the agent made one MCP call");
+	for (const turn of turns) assert.equal(turn.piCalls.size, 0, "no Pi tool call is left waiting");
+	for (const { controller } of calls) {
+		if (cancelled) assert.ok(controller.signal.aborted, "the MCP call was cancelled");
+		assert.equal(getEventListeners(controller.signal, "abort").length, 0, "no abort listener is left on the MCP call");
+	}
+}
+
+for (const transport of ["stdio", "http"] as const) {
+	test(`an MCP ${transport} disconnect while Pi runs the tool settles the call, and Pi's late result is ignored`, async (t) => {
+		const { turns, calls } = spyOnMcpCalls(t);
+		const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+		t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+		const env: Record<string, string> = { FAKE_MCP_DISCONNECT: "1", FAKE_GATE_DIR: gateDir, ...(transport === "http" ? { FAKE_MCP_HTTP: "1" } : {}) };
+		const handle = makeProvider([agent({ mcpTransport: transport, env })]);
+		const controller = new AbortController();
+		const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+		const first = await step(handle, messages, undefined, { signal: controller.signal });
+		assert.equal(first.stopReason, "toolUse");
+		assert.equal(turns.length, 1);
+		assert.equal(turns[0]?.piCalls.size, 1, "Pi runs the call");
+		assert.equal(calls.length, 1, "the server dispatched the agent's MCP call");
+		// The agent disconnects only now, while Pi runs the tool, and holds its turn open until released.
+		writeFileSync(join(gateDir, "disconnect"), "");
+		assert.deepEqual(
+			await settledReply(calls[0]),
+			{ jsonrpc: "2.0", id: 3, result: { content: [{ type: "text", text: "The tool call was cancelled." }], isError: true } },
+			"the provider rejects the call it no longer runs for anyone",
+		);
+		assert.equal(turns[0]?.outcome, null, "the turn is still running, so the disconnect alone settled the call");
+		assertCallsSettled(turns, calls, true);
+		writeFileSync(join(gateDir, "release"), "");
+		messages.push(first, ...(await answerTools(handle, first)));
+		const last = await step(handle, messages, undefined, { signal: controller.signal });
+		assert.equal(last.stopReason, "stop");
+		assert.doesNotMatch(textOf(last), /STILL-PENDING|GATE-TIMEOUT/);
+		assert.match(textOf(last), /^DISCONNECTED CALL<<<error:[^>]+>>>$/);
+		assertCallsSettled(turns, calls, true);
+		assert.equal(getEventListeners(controller.signal, "abort").length, 0, "no abort listener is left on Pi's signal");
+	});
+
+	test(`a session revoked while Pi runs a tool over ${transport} settles the MCP call, and the next prompt runs`, async (t) => {
+		const { turns, calls } = spyOnMcpCalls(t);
+		const handle = makeProvider([agent({ mcpTransport: transport, env: transport === "http" ? { FAKE_MCP_HTTP: "1" } : {} })]);
+		const controller = new AbortController();
+		const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+		const first = await step(handle, messages, undefined, { signal: controller.signal });
+		assert.equal(first.stopReason, "toolUse");
+		assert.equal(turns[0]?.piCalls.size, 1);
+		// A new working directory ends the session, which revokes its MCP nonce.
+		handle.resetSession(join(tmpdir(), "pi-acp-revoked"));
+		await settledReply(calls[0]);
+		for (let waited = 0; turns[0]?.outcome === null && waited < 2000; waited += 10) await sleep(10);
+		assert.notEqual(turns[0]?.outcome, null, "the revoked session's turn ended");
+		assertCallsSettled(turns, calls, false);
+		assert.equal(getEventListeners(controller.signal, "abort").length, 0, "no abort listener is left on Pi's signal");
+		messages.push(first, ...(await answerTools(handle, first)), user("ECHO CALLREPORT after"));
+		const next = textOf(await step(handle, messages));
+		assert.match(next, /^ECHO\[sess-2\]<<<[\s\S]*ECHO CALLREPORT after>>> /);
+		assert.match(next, /CANCELLEDCALL<<<(The turn ended before Pi ran this tool\.|The tool call was cancelled\.|error:connection closed)>>>$/, "the agent's MCP call got an answer");
+	});
+}
+
+test("a loadout change mid-session sends tools/list_changed over stdio and tools/list serves the new set", async () => {
+	const handle = makeProvider([agent()]);
+	const messages: Message[] = [user("WATCHTOOLS one")];
+	const first = await step(handle, messages, undefined, { tools: [echoTool] });
+	assert.equal(textOf(first), "LISTCHANGED<<<>>> TOOLS<<<echo>>>");
+	messages.push(first, user("WATCHTOOLS two"));
+	const second = await step(handle, messages, undefined, { tools: [echoTool, shoutTool] });
+	assert.equal(textOf(second), "LISTCHANGED<<<notifications/tools/list_changed>>> TOOLS<<<echo,shout>>>");
+});
 
 /** Streams `messages` and aborts on the first thinking delta; returns the aborted message. */
 async function abortedStep(handle: AcpProviderHandle, messages: Message[]): Promise<AssistantMessage> {
