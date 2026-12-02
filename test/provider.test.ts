@@ -1706,6 +1706,28 @@ test("native tools: a quote that opens a header value mid-word still takes its c
 	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC more' tail\nnext"), "Cookie: [redacted]\nnext");
 });
 
+test("native tools: a header value's closing quote before a letter closes it when no quote pairs with it on its line", () => {
+	assert.equal(redactSecrets('Cookie: k"a\nSYNTHETIC "c\nnext'), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC 'more\nnext"), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets('Cookie: k"a\nSYNTHETIC "c\\\nnext "x'), 'Cookie: [redacted]\nnext "x', "an escaped line break ends the line");
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC 'c\\\r\nnext 'x"), "Cookie: [redacted]\r\nnext 'x", "an escaped carriage return ends the line");
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nnext\necho 'hi' x"), "Cookie: [redacted]\nnext\necho 'hi' x", "a paired quote still opens");
+});
+
+test("native tools: a title cut between a URL password and its @ does not keep the password", () => {
+	const prefix = "x".repeat(3_980);
+	const title = redactTitle(`${prefix}https://user:SYNTHETICPASSWORD@host/path`);
+	assert.ok(!title.includes("SYNTHET"), title.slice(-40));
+	assert.equal(title, `${prefix}https://user:[redacted]…`);
+	assert.equal(redactTitle(`${"x".repeat(3_990)}https://host/a`), `${"x".repeat(3_990)}https://ho…`, "a URL without a password keeps its cut host");
+});
+
+test("native tools: a title cut inside a surrogate pair keeps whole characters", () => {
+	const title = redactTitle(`${"a".repeat(3_999)}😀tail`);
+	assert.equal(title, `${"a".repeat(3_999)}…`);
+	assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(title), "no lone high surrogate");
+});
+
 test("native tools: a header value's closing quote after a space and before a separator still closes it", () => {
 	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC ';\nnext"), "Cookie: [redacted]\nnext");
 	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC ', y\nnext"), "Cookie: [redacted]\nnext");

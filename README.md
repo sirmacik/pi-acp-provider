@@ -258,7 +258,8 @@ Global keys:
   secret-named fields such as `GITHUB_TOKEN`) are replaced with `[redacted]`
   first, in the title as in the input; inputs over 4000 characters are not
   kept, and are dropped before redaction; titles are cut to 4000 characters
-  before redaction. Tool titles shown inline (with
+  before redaction, and a URL password the cut separates from its `@` is
+  redacted too. Tool titles shown inline (with
   native rows off) are redacted the same way. If the agent calls one of Pi's tools while Pi
   waits on a row, the row ends with the output so far and says the call was
   still running, since Pi must return before it can run the agent's call.

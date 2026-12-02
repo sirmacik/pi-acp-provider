@@ -135,14 +135,31 @@ function nextQuote(text: string, open: number): number {
 const QUOTED_START = /[\p{L}\p{M}\p{N}_$/~-]/u;
 
 /**
+ * Whether another unescaped quote of the same style as the one at `at` follows it on the same line.
+ * WARN: an escaped line break still ends the line; skipping it as an escape would take a quote on the next line
+ * for the partner, and the header would end before the line it should redact.
+ */
+function pairedOnLine(text: string, at: number): boolean {
+	for (let index = at + 1; index < text.length; index++) {
+		const char = text[index]!;
+		if (char === "\\") index++;
+		if (text[index] === "\n" || text[index] === "\r") return false;
+		if (char !== "\\" && char === text[at]) return true;
+	}
+	return false;
+}
+
+/**
  * Whether the quote at `at` can close a value: it does not open one (`echo 'hi'`) and is not inside a word (`it's`).
- * WHY: a quote after whitespace opens a value only when what follows can start one; before a separator or closing
- * bracket (`y ';`, `y '),`) it closes, since taking it for an opening quote would leave the lines it closes visible.
+ * WHY: a quote after whitespace opens a value only when what follows can start one and a quote of its style closes
+ * it on the same line; before a separator or closing bracket (`y ';`, `y '),`), or with no partner on its line
+ * (`SECRET "c`), it closes, since taking it for an opening quote would leave the lines it closes visible. The
+ * partner scan stops at the next quote of the style, which the caller scans from next, so the pass stays linear.
  */
 function canClose(text: string, at: number): boolean {
 	const before = text[at - 1] ?? "\n";
 	const after = text[at + 1] ?? "";
-	const opens = /\s/.test(before) && QUOTED_START.test(after);
+	const opens = /\s/.test(before) && QUOTED_START.test(after) && pairedOnLine(text, at);
 	const inWord = WORD_CHAR.test(before) && WORD_CHAR.test(after);
 	return !opens && !inWord;
 }
@@ -291,13 +308,32 @@ function redact(text: string, cut: boolean): string {
 	return redacted + text.slice(copied);
 }
 
+/** A URL's user and the start of its password at the end of a cut text, whose `@` was cut off. */
+const CUT_USERINFO = /^\/\/[^/\s:@]+:(?=[^@\s/]+$)/;
+
+/**
+ * `text` cut to at most `length` UTF-16 units, with a URL password whose `@` the cut removed replaced.
+ * WHY: the scan only knows `//user:pass` is a password by its `@`, so without this the password before the cut
+ * would be kept. The cut never splits a surrogate pair, which would leave half a character in the title.
+ */
+function cutTitle(text: string, length: number): string {
+	let end = length;
+	const last = text.charCodeAt(end - 1);
+	if (last >= 0xd800 && last <= 0xdbff) end--;
+	const kept = text.slice(0, end);
+	const authority = kept.lastIndexOf("//");
+	if (authority === -1) return kept;
+	const userinfo = CUT_USERINFO.exec(kept.slice(authority));
+	return userinfo ? kept.slice(0, authority + userinfo[0].length) + REDACTED : kept;
+}
+
 /**
  * A tool title for the transcript and the reply: cut to a bounded length, then redacted like an input.
  * WHY: unlike an input, a title is kept whatever its size, so the cut bounds the redaction's cost on any title.
  */
 export function redactTitle(title: string): string {
 	const cut = title.length > MAX_TITLE_CHARS;
-	return redact(cut ? `${title.slice(0, MAX_TITLE_CHARS)}…` : title, cut);
+	return redact(cut ? `${cutTitle(title, MAX_TITLE_CHARS)}…` : title, cut);
 }
 
 /**
