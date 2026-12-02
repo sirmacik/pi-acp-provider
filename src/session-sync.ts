@@ -185,17 +185,26 @@ function promptPart(blocks: AcpContentBlock[], record: () => void, options: { om
  */
 export function partsIn(parts: readonly PromptPart[], payload: unknown): PromptPart[] {
 	const prompt: unknown[] = isRecord(payload) && Array.isArray(payload.prompt) ? payload.prompt : [];
+	return partsInSerialized(
+		parts,
+		prompt.map((block) => ({ block, text: JSON.stringify(block) })),
+	);
+}
+
+/**
+ * `partsIn` over a prompt already serialized: each sent block's own object (if known) and the exact text the
+ * agent got for it. WARN: `text` must come from the one serialization that was sent; a block serialized again
+ * (a stateful `toJSON`) may read differently.
+ */
+export function partsInSerialized(parts: readonly PromptPart[], prompt: readonly { block: unknown; text: string | undefined }[]): PromptPart[] {
 	const ours = new Set<unknown>(parts.flatMap((part) => part.blocks));
-	const kept = new Set<unknown>();
-	const rebuilt = new Map<string, number>();
-	for (const block of prompt) {
-		if (ours.has(block)) kept.add(block);
-		else {
-			const text = JSON.stringify(block);
-			rebuilt.set(text, (rebuilt.get(text) ?? 0) + 1);
-		}
+	const kept = new Map<unknown, (string | undefined)[]>();
+	const rebuilt = new Map<string | undefined, number>();
+	for (const { block, text } of prompt) {
+		if (ours.has(block)) kept.set(block, [...(kept.get(block) ?? []), text]);
+		else rebuilt.set(text, (rebuilt.get(text) ?? 0) + 1);
 	}
-	const keptUnchanged = (block: AcpContentBlock, text: string): boolean => kept.has(block) && JSON.stringify(block) === text;
+	const keptUnchanged = (block: AcpContentBlock, text: string): boolean => kept.get(block)?.every((sent) => sent === text) === true;
 	const missing = new Map<string, number>();
 	for (const part of parts) {
 		part.blocks.forEach((block, index) => {

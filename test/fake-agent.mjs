@@ -100,6 +100,8 @@
  *   - FAKE_STEERING=1    advertises and accepts `_session/steering`
  *     FAKE_STEERING_RESULT=<json>  answers a steer of a running turn with that result instead,
  *                   without taking the steer
+ *     FAKE_STEER_GATE=1  on a steer of a running turn, creates FAKE_GATE_DIR/steer-arrived and holds
+ *                   the answer until FAKE_GATE_DIR/steer-release exists
  */
 
 import { spawn } from "node:child_process";
@@ -767,6 +769,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			const running = activePrompts.get(message.params.sessionId);
 			if (running && !running.finished && process.env.FAKE_STEERING_RESULT !== undefined) {
 				reply(message.id, JSON.parse(process.env.FAKE_STEERING_RESULT));
+			} else if (running && !running.finished && process.env.FAKE_STEER_GATE === "1") {
+				steered.push(steerText);
+				writeFileSync(`${process.env.FAKE_GATE_DIR}/steer-arrived`, "");
+				void gate("steer-release").then(() => reply(message.id, { outcome: "steered" }));
 			} else if (running && !running.finished) {
 				steered.push(steerText);
 				reply(message.id, { outcome: "steered" });

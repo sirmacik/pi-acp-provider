@@ -131,6 +131,8 @@ export class LiveTurn {
 	readonly onRawUpdate: ((params: unknown) => void) | undefined;
 	/** Told to the user when the turn ends in an error, after the error itself. */
 	notice: string | undefined = undefined;
+	/** A token of the newest Pi request continuing this turn: only that one may attach once its awaits resume. */
+	continuation: object | undefined = undefined;
 
 	constructor(setup: LiveTurnSetup) {
 		this.key = setup.key;

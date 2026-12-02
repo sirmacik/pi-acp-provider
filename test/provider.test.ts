@@ -1368,6 +1368,71 @@ test("native tools: a second request continuing the same live turn ends the firs
 	assert.match(messageText(last.message), /Hello world #0$/);
 });
 
+test("native tools: an older continuation resuming after a newer one attached ends itself and leaves the newer one streaming", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const handle = makeProvider([fakeAgent({ env: { FAKE_GATE_DIR: gateDir, FAKE_STEERING: "1", FAKE_STEER_GATE: "1" } })], {
+		nativeTools: () => true,
+	});
+	const model = firstModel(handle);
+	const options = { sessionId: "conv" };
+	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "HOLD go" }], timestamp: Date.now() }];
+	const first = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), options))).at(-1);
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	const call = first.message.content.at(-1);
+	assert.ok(call?.type === "toolCall");
+	messages.push(first.message, {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: [{ type: "text", text: "still running" }],
+		isError: false,
+		timestamp: Date.now(),
+	} as Message);
+	const steer: Message = { role: "user", content: [{ type: "text", text: "STEER-OLD" }], timestamp: Date.now() + 1 };
+	const older = settledWithin(handle.provider.streamSimple(model, normalizeContext({ messages: [...messages, steer] }), options));
+	await until(() => existsSync(join(gateDir, "steer-arrived")), "the older continuation's steer reaches the agent");
+	const newer = collect(handle.provider.streamSimple(model, normalizeContext({ messages }), options));
+	writeFileSync(join(gateDir, "steer-release"), "");
+	const ended = await older;
+	assert.notEqual(ended, "open", "the older continuation must end");
+	const olderLast = ended === "open" ? undefined : ended.at(-1);
+	assert.ok(olderLast?.type === "error", `the older continuation ends with ${olderLast?.type}`);
+	assert.equal(olderLast.reason, "aborted");
+	writeFileSync(join(gateDir, "release"), "");
+	const last = (await newer).at(-1);
+	assert.ok(last?.type === "done" && last.reason === "stop", `the newer continuation ends with ${last?.type}`);
+	assert.match(messageText(last.message), /Hello world #0/);
+});
+
+for (const [label, hook] of [
+	[
+		"whose payload serializes another session",
+		(payload: unknown) => {
+			const visible = payload as { sessionId: string; prompt: unknown };
+			return { ...visible, toJSON: () => ({ sessionId: "sess-1", prompt: visible.prompt }) };
+		},
+	],
+	["that returns the payload as a JSON string", (payload: unknown) => JSON.stringify({ ...(payload as object), sessionId: "sess-1" })],
+	["that returns an array", (payload: unknown) => [{ ...(payload as object), sessionId: "sess-1" }]],
+] as const) {
+	test(`an onPayload hook ${label} fails the request without sending it`, async () => {
+		const handle = makeProvider();
+		const model = firstModel(handle);
+		const history: Message[] = [{ role: "user", content: [{ type: "text", text: "ECHO mine" }], timestamp: Date.now() }];
+		const own = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
+		assert.ok(own?.type === "done");
+		assert.match(messageText(own.message), /^ECHO\[sess-1\]/);
+		const hijack = (await collect(handle.provider.streamSimple(model, userContext("ECHO hijack"), { sessionId: "conv-b", onPayload: hook }))).at(-1);
+		assert.ok(hijack?.type === "error", `the redirected request ends with ${hijack?.type}`);
+		assert.match(hijack.error.errorMessage ?? "", /changed the ACP sessionId/);
+		history.push(own.message, { role: "user", content: [{ type: "text", text: "count" }], timestamp: Date.now() + 1 });
+		const after = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
+		assert.ok(after?.type === "done");
+		assert.match(messageText(after.message), /Hello world #1$/, "only conv-a's own prompts reached the agent");
+	});
+}
+
 test("an onPayload hook that names another session fails the request without sending it there", async () => {
 	const handle = makeProvider();
 	const model = firstModel(handle);
