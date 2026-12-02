@@ -12,6 +12,8 @@ type TurnLifecycle = ReturnType<typeof createTurnLifecycle>;
 
 export interface PiToolBridgeDeps {
 	lives: Map<string, LiveTurn>;
+	/** Requests that own a `LiveTurn.key` while they set up; their tool lists must outlive a session reset. */
+	claims: ReadonlyMap<string, unknown>;
 	isCurrent: (turn: LiveTurn) => boolean;
 	syncOf: (turn: LiveTurn) => SyncState | undefined;
 	wiringOf: (client: AcpClient) => Map<string, string>;
@@ -28,7 +30,13 @@ function sameJson(left: unknown, right: unknown): boolean {
 	}
 }
 
-export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatch, notifyWaiters, log }: PiToolBridgeDeps) {
+/** Whether a reported call names Pi's tool `name`, by a structured identity or its title. */
+function namesTool(entry: LiveTurn["tools"] extends Map<string, infer Entry> ? Entry : never, name: string): boolean {
+	if (piToolRef(undefined, entry.title) === name) return true;
+	return entry.identities.some((identity) => typeof identity === "string" && PI_TOOL_NAME.exec(identity)?.[1] === name);
+}
+
+export function createPiToolBridge({ lives, claims, isCurrent, syncOf, wiringOf, dispatch, notifyWaiters, log }: PiToolBridgeDeps) {
 	/** The tools served to each agent in each conversation, by `LiveTurn.key`, from that conversation's latest Pi context. */
 	const served = new Map<string, McpTool[]>();
 	/** The `served` key each minted MCP nonce lists and calls tools from, until it is revoked. */
@@ -36,6 +44,13 @@ export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatc
 	const revokeNonce = (nonce: string): void => {
 		nonceServed.delete(nonce);
 		mcp?.revoke(nonce);
+		pruneServed();
+	};
+	/** Drops the tool lists no request, live turn or MCP nonce refers to any longer. */
+	const pruneServed = (keep?: string): void => {
+		const used = new Set<string>([...nonceServed.values(), ...claims.keys(), ...[...lives.values()].map((turn) => turn.key)]);
+		if (keep !== undefined) used.add(keep);
+		for (const key of served.keys()) if (!used.has(key)) served.delete(key);
 	};
 	let mcp: PiMcpServer | null = null;
 	/** The ACP session each bound MCP nonce belongs to; a call is accepted only for the live turn's session. */
@@ -44,6 +59,11 @@ export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatc
 	const mintedNonces = new WeakMap<Record<string, unknown>, string>();
 	const liveOn = (client: AcpClient, sessionId: string | undefined): LiveTurn | undefined =>
 		[...lives.values()].find((turn) => turn.acp === client && turn.sessionId === sessionId && isCurrent(turn));
+	/** The current turn of the session the MCP nonce is bound to, if any. */
+	const turnOfNonce = (nonce: string): LiveTurn | undefined => {
+		const owner = nonceSessions.get(nonce);
+		return owner && [...lives.values()].find((candidate) => candidate.agent.id === owner.agentId && candidate.instance === owner.instance && isCurrent(candidate));
+	};
 
 	/**
 	 * Whether a permission request is for a call of Pi's own tool, judged by structure only (fail closed): it
@@ -99,7 +119,12 @@ export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatc
 	 */
 	async function mcpServer(agent: AcpAgentConfig): Promise<PiMcpServer | null> {
 		if (agent.piTools === "off") return null;
-		mcp ??= new PiMcpServer({ tools: (_agentId, nonce) => served.get(nonceServed.get(nonce) ?? "") ?? [], call: handleMcpCall, log });
+		mcp ??= new PiMcpServer({
+			tools: (_agentId, nonce) => served.get(nonceServed.get(nonce) ?? "") ?? [],
+			call: handleMcpCall,
+			admit: (_agentId, nonce) => turnOfNonce(nonce) ?? null,
+			log,
+		});
 		try {
 			await mcp.start();
 			return mcp;
@@ -125,6 +150,7 @@ export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatc
 		});
 		const previous = served.get(servedKey);
 		served.set(servedKey, tools);
+		pruneServed(servedKey);
 		if (previous && !sameJson(previous, tools)) mcp?.notifyToolsChanged(agent.id);
 	}
 
@@ -177,14 +203,11 @@ export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatc
 
 	/** An MCP `tools/call` from the agent: becomes a Pi tool call in the running turn. */
 	function handleMcpCall(call: McpCall): Promise<McpCallResult> {
-		const owner = nonceSessions.get(call.nonce);
-		const turn =
-			owner &&
-			[...lives.values()].find(
-				(candidate) => candidate.agent.id === owner.agentId && candidate.instance === owner.instance && isCurrent(candidate),
-			);
+		const turn = turnOfNonce(call.nonce);
 		if (
 			!turn ||
+			// WHY: a call admitted in an earlier turn (or between turns) belongs to that turn's context, not this one's.
+			turn !== call.admission ||
 			turn.agent.id !== call.agentId ||
 			!turn.accepting ||
 			turn.outcome ||
@@ -196,13 +219,12 @@ export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatc
 			return Promise.reject(new Error(`Pi has no tool named '${call.name}'.`));
 		}
 		// The agent's own report of this call is shown by Pi's tool row instead.
-		for (const entry of [...turn.tools.values()].reverse()) {
-			if (entry.piOwned || isFinalStatus(entry.state.status)) continue;
-			if (piToolRef(undefined, entry.title) === call.name || sameJson(entry.rawInput, call.arguments)) {
-				entry.piOwned = true;
-				break;
-			}
-		}
+		// WARN: only a row that names this tool may be claimed; input alone (often `{}`) matches unrelated rows.
+		const naming = [...turn.tools.values()]
+			.reverse()
+			.filter((entry) => !entry.piOwned && !isFinalStatus(entry.state.status) && namesTool(entry, call.name));
+		const report = naming.find((entry) => sameJson(entry.rawInput, call.arguments)) ?? naming[0];
+		if (report) report.piOwned = true;
 		// A mirrored row Pi is waiting on would block it from running this call, which the agent waits on.
 		for (const entry of turn.tools.values()) {
 			if (entry.waiters.size === 0) continue;
@@ -238,6 +260,7 @@ export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatc
 		dispose(): void {
 			nonceSessions.clear();
 			nonceServed.clear();
+			served.clear();
 			mcp?.dispose();
 			mcp = null;
 		},

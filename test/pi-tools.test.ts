@@ -13,6 +13,11 @@ import type { AcpAgentConfig } from "../src/config.ts";
 import { toToolResult } from "../src/native-tools.ts";
 import { PiMcpServer, flattenRootCombinators, toMcpTool } from "../src/mcp-server.ts";
 import { LiveTurn } from "../src/live-turn.ts";
+import { createPiToolBridge } from "../src/pi-tool-bridge.ts";
+import type { AcpClient, SessionInstance } from "../src/acp-client.ts";
+import type { AcpAgentInfo } from "../src/acp.ts";
+import { request as httpRequest, type IncomingMessage } from "node:http";
+import { once } from "node:events";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -446,8 +451,29 @@ test("a pending call whose waiting row Pi's handoff of another call ended is sti
 		messages.push(message);
 		if (message.stopReason !== "toolUse") {
 			assert.match(textOf(message), /OVERLAPPERM<<<allow>>> TOOLS<<<echo>>> RESULT<<<echoed hi>>>/);
-			assert.match(rows[0] ?? "", /Handed to Pi as echo/, "the handoff ended r1's row with a synthetic status");
+			assert.equal(rows.length, 1, "the handoff ended r1's row, so Pi could run the call");
+			assert.doesNotMatch(rows[0] ?? "", /Handed to Pi/, "r1 names no Pi tool, so its matching input does not make it the call's report");
 			assert.deepEqual(asked, []);
+			return;
+		}
+		const results = await answerTools(handle, message);
+		for (const result of results) if (result.role === "toolResult" && result.toolName === "acp_tool") rows.push(JSON.stringify(result.content));
+		messages.push(...results);
+	}
+	assert.fail("the turn did not end");
+});
+
+test("an unrelated native row with {} input is not taken for a Pi tool call with {} arguments", async () => {
+	const handle = makeProvider([agent()], { nativeTools: () => true });
+	const messages: Message[] = [user("MCPCALL:echo:{} OVERLAP")];
+	const rows: string[] = [];
+	for (let index = 0; index < 5; index++) {
+		const message = await step(handle, messages);
+		messages.push(message);
+		if (message.stopReason !== "toolUse") {
+			assert.match(textOf(message), /TOOLS<<<echo>>> RESULT<<<echoed undefined>>>/);
+			assert.equal(rows.length, 1, "r1 stays its own native row");
+			assert.doesNotMatch(rows[0] ?? "", /Handed to Pi/);
 			return;
 		}
 		const results = await answerTools(handle, message);
@@ -1335,4 +1361,139 @@ test("after a respawn reuses a session id, a turn parked at a native tool call d
 	fresh.push(answered, user("ECHO after"));
 	const after = await step(handle, fresh, undefined, { sessionId: "conv-c" });
 	assert.match(textOf(after), /^ECHO\[sess-1\]<<<ECHO after>>>$/, "conversation c keeps its session, which reuses the parked turn's id");
+});
+
+/** Pi's tool bridge over fake turns and a fake client, with an HTTP MCP session per bound ACP session. */
+async function bridgeHarness(t: TestContext) {
+	const lives = new Map<string, LiveTurn>();
+	const claims = new Map<string, AbortController>();
+	const dispatched: { turn: LiveTurn; id: string }[] = [];
+	let onLookup: (() => void) | undefined;
+	const bridge = createPiToolBridge({
+		lives,
+		claims,
+		isCurrent: () => {
+			onLookup?.();
+			return true;
+		},
+		syncOf: () => undefined,
+		wiringOf: () => new Map(),
+		dispatch: (turn, event) => {
+			if (event.type === "pi_tool_call") dispatched.push({ turn, id: event.id });
+		},
+		notifyWaiters: () => {},
+		log: undefined,
+	});
+	t.after(() => bridge.dispose());
+	const config = agent({ mcpTransport: "http" });
+	const instances = new Map<string, SessionInstance>();
+	const client = { instance: (sessionId: string) => instances.get(sessionId) } as unknown as AcpClient;
+	const info = { capabilities: { mcpHttp: true, image: false, systemPrompt: false, steering: false } } as AcpAgentInfo;
+	const context = normalizeContext({ tools: [echoTool], messages: [user("hi")] });
+	/** Binds a new ACP session `sessionId` of conversation `key`; returns its MCP endpoint. */
+	const bind = async (key: string, sessionId: string) => {
+		const server = await bridge.mcpServer(config);
+		assert.ok(server);
+		const setup = bridge.sessionSetup(config, client, server, key, "", () => {});
+		const params = setup.params(info);
+		instances.set(sessionId, {} as SessionInstance);
+		setup.settled?.(params, sessionId);
+		const [entry] = params.mcpServers as { url: string; headers: { name: string; value: string }[] }[];
+		assert.ok(entry);
+		const headers = { ...Object.fromEntries(entry.headers.map((header) => [header.name, header.value])), "content-type": "application/json" };
+		const listed = async (): Promise<string[]> => {
+			const response = await fetch(entry.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }), signal: AbortSignal.timeout(2000) });
+			return ((await response.json()) as { result: { tools: { name: string }[] } }).result.tools.map((tool) => tool.name);
+		};
+		return { url: entry.url, headers, listed, instance: instances.get(sessionId) };
+	};
+	const turn = (key: string, sessionId: string): LiveTurn => {
+		const live = new LiveTurn({
+			key,
+			agent: config,
+			modelId: "fake",
+			acp: client,
+			sessionId,
+			instance: instances.get(sessionId),
+			controller: new AbortController(),
+			native: false,
+			steering: false,
+			onRawUpdate: undefined,
+		});
+		live.accepting = true;
+		return live;
+	};
+	/** Resolves on the bridge's next turn lookup, which admits an MCP request; after 1 s without one, anyway. */
+	const lookedUp = () =>
+		Promise.race([new Promise<void>((resolve) => (onLookup = () => ((onLookup = undefined), resolve()))), sleep(1000)]);
+	return { bridge, config, context, lives, dispatched, bind, turn, lookedUp };
+}
+
+/** Starts an HTTP tools/call of echo and sends all of its body but the last bytes; `finish` sends them. */
+function partialCall(url: string, headers: Record<string, string>) {
+	const body = JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "echo", arguments: { text: "hi" } } });
+	const request = httpRequest(url, { method: "POST", headers });
+	request.on("error", () => {});
+	type Reply = { result: { content: { text: string }[]; isError?: boolean } };
+	const answered = once(request, "response").then(async ([response]) => {
+		let text = "";
+		for await (const chunk of response as IncomingMessage) text += chunk;
+		return JSON.parse(text) as Reply;
+	});
+	const reply = Promise.race([
+		answered,
+		sleep(2000).then((): Reply => ({ result: { content: [{ text: "no reply within 2000ms" }], isError: true } })),
+	]);
+	request.write(body.slice(0, -5));
+	return { reply, finish: () => request.end(body.slice(-5)) };
+}
+
+test("an HTTP tool call admitted during one turn is refused once a later turn of the session runs", async (t) => {
+	const harness = await bridgeHarness(t);
+	harness.bridge.updateServedTools(harness.config, "conv", harness.context);
+	const endpoint = await harness.bind("conv", "s1");
+	harness.lives.set("conv", harness.turn("conv", "s1"));
+	const admitted = harness.lookedUp();
+	const call = partialCall(endpoint.url, endpoint.headers);
+	await admitted;
+	harness.lives.set("conv", harness.turn("conv", "s1"));
+	call.finish();
+	const reply = await call.reply;
+	assert.equal(reply.result.isError, true);
+	assert.match(reply.result.content[0]?.text ?? "", /not running a turn/);
+	assert.deepEqual(harness.dispatched, [], "the call never reaches the later turn");
+});
+
+test("an HTTP tool call admitted and completed during one turn runs in that turn", async (t) => {
+	const harness = await bridgeHarness(t);
+	harness.bridge.updateServedTools(harness.config, "conv", harness.context);
+	const endpoint = await harness.bind("conv", "s1");
+	const live = harness.turn("conv", "s1");
+	harness.lives.set("conv", live);
+	const admitted = harness.lookedUp();
+	const call = partialCall(endpoint.url, endpoint.headers);
+	await admitted;
+	call.finish();
+	for (let waited = 0; harness.dispatched.length === 0 && waited < 2000; waited += 10) await sleep(10);
+	assert.equal(harness.dispatched[0]?.turn, live);
+	live.piCalls.get(harness.dispatched[0]!.id)?.resolve({ content: [{ type: "text", text: "ran" }] });
+	assert.equal((await call.reply).result.content[0]?.text, "ran");
+});
+
+test("served tool lists are dropped once no request, turn or MCP session refers to them, and on dispose", async (t) => {
+	const harness = await bridgeHarness(t);
+	const { bridge, config, context } = harness;
+	bridge.updateServedTools(config, "kept", context);
+	const kept = await harness.bind("kept", "s1");
+	assert.deepEqual(await kept.listed(), ["echo"]);
+	bridge.updateServedTools(config, "dropped", context);
+	bridge.updateServedTools(config, "kept", context);
+	assert.deepEqual(await (await harness.bind("dropped", "s2")).listed(), [], "a list nothing referred to was dropped");
+	assert.deepEqual(await kept.listed(), ["echo"], "a bound session keeps its list");
+	bridge.revokeSessionNonces(config, "s1");
+	assert.deepEqual(await (await harness.bind("kept", "s3")).listed(), [], "the list went with its last session");
+	bridge.updateServedTools(config, "after", context);
+	assert.deepEqual(await (await harness.bind("after", "s4")).listed(), ["echo"]);
+	bridge.dispose();
+	assert.deepEqual(await (await harness.bind("after", "s5")).listed(), [], "dispose drops every list");
 });
