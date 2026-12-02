@@ -292,8 +292,12 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 	}
 	const sendable = users.filter((user) => !isHeld(user) && userBlocks(user, images).length > 0);
 	const fresh = sendable.filter((user) => !state.delivered.has(messageKey(user)));
-	// WHY: with nothing new, the request is Pi retrying the last one; a recovered steer is new enough.
-	const sentUsers = fresh.length > 0 || late.length > 0 ? fresh : sendable.slice(-1);
+	// WHY: with nothing new, the request is Pi retrying the last one; a recovered steer is new enough. It is
+	// a retry only when the newest user was already delivered: a newer user with nothing to send (empty
+	// text) is a new request, and must not replay the delivered one, which may have had side effects.
+	const newest = users.filter((user) => !isHeld(user)).at(-1);
+	const retried = newest !== undefined && state.delivered.has(messageKey(newest)) ? [newest] : [];
+	const sentUsers = fresh.length > 0 || late.length > 0 ? fresh : retried;
 	if (sentUsers.length === 0 && late.length === 0) return null;
 	for (const user of sentUsers) {
 		// WHY: once the agent answers, a user the hook left out falls behind the reply and would reach the

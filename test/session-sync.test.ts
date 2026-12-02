@@ -168,6 +168,31 @@ test("with nothing new, a retried request sends its last user again", () => {
 	assert.deepEqual(texts(build(state, [u1, failed])), ["one"]);
 });
 
+test("a new empty user after a failed, delivered request does not replay that request", () => {
+	const state = newSyncState("");
+	const u1 = user("one");
+	const failed = reply("failed", { stopReason: "error" });
+	streamed(state, build(state, [u1]), failed);
+	const empty = user("");
+	const steers = new PendingSteers();
+	const messages = [u1, failed, empty];
+	const delivered = [...state.delivered];
+	const prompt = buildPromptBlocks({
+		systemPromptMode: "prompt",
+		systemPrompt: "",
+		state,
+		messages,
+		held: steers.recover(OWNER, messages, state),
+		images: false,
+		replyTimestamp: ++clock,
+		steers,
+		owner: OWNER,
+	});
+	assert.equal(prompt, null, "the delivered request is not sent again");
+	assert.deepEqual([...state.delivered], delivered, "nothing new is recorded");
+	assert.ok(!state.delivered.has(messageKey(empty)));
+});
+
 test("noteStreamed records own replies Pi keeps, and diverged sees a fork that keeps an earlier one", () => {
 	const state = newSyncState("");
 	const u1 = user("one");
