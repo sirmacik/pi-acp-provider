@@ -16,7 +16,7 @@ import {
 	type PromptInput,
 	type SyncState,
 } from "../src/session-sync.ts";
-import { messageKey } from "../src/transcript.ts";
+import { messageKey, transcriptOf } from "../src/transcript.ts";
 
 let clock = 1_000;
 const user = (text: string): UserMessage => ({ role: "user", content: [{ type: "text", text }], timestamp: ++clock });
@@ -143,6 +143,20 @@ test("two users with the same timestamp and content length but different text ar
 	assert.deepEqual(texts(second), ["rite", "next"]);
 	acceptAll(second);
 	assert.ok(state.delivered.has(messageKey(u2)));
+});
+
+test("a newest message over the transcript cap is cut and marked, not left out", () => {
+	const older = user("older");
+	const huge = reply(`start-${"x".repeat(150_000)}`, { provider: "other" });
+	const { text, shown } = transcriptOf([older, huge]);
+	assert.match(text, /^\[1 earlier message\(s\) omitted\]\n\n\[assistant\]\nstart-x/);
+	assert.match(text, /… \[\d+ more characters\]$/);
+	assert.ok(text.length <= 120_000 + 100, `transcript is ${text.length} characters`);
+	assert.deepEqual(shown, [huge]);
+
+	const state = newSyncState("");
+	const seed = texts(build(state, [older, huge, user("new")]))[0]!;
+	assert.match(seed, /^<conversation-history>[\s\S]*start-x[\s\S]*more characters\]/);
 });
 
 test("with nothing new, a retried request sends its last user again", () => {

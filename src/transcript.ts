@@ -13,7 +13,7 @@ import type { Message, ToolResultMessage, UserMessage } from "@earendil-works/pi
 /** An ACP prompt `ContentBlock`. */
 export type AcpContentBlock = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 
-/** Cap for a rendered transcript; the oldest part is dropped first. */
+/** Cap for a rendered transcript; the oldest part is dropped first, and a newest message over it is cut. */
 const MAX_TRANSCRIPT_CHARS = 120_000;
 const MAX_TOOL_TEXT_CHARS = 2_000;
 
@@ -98,8 +98,14 @@ export function transcriptOf(messages: readonly Message[]): { text: string; show
 		total += (parts[start - 1]?.text.length ?? 0) + 2;
 		start--;
 	}
-	const omitted = start > 0 ? `[${start} earlier message(s) omitted]\n\n` : "";
 	const shown = parts.slice(start);
+	const newest = parts.at(-1);
+	if (shown.length === 0 && newest) {
+		// WHY: the newest message is what the agent most needs; one over the cap goes in cut, not left out.
+		start--;
+		shown.push({ message: newest.message, text: clip(newest.text, MAX_TRANSCRIPT_CHARS) });
+	}
+	const omitted = start > 0 ? `[${start} earlier message(s) omitted]\n\n` : "";
 	return { text: omitted + shown.map((part) => part.text).join("\n\n"), shown: shown.map((part) => part.message) };
 }
 
