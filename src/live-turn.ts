@@ -86,24 +86,24 @@ export type LiveTurnSetup = Pick<
 
 export class LiveTurn {
 	/** `turnKey(agent id, Pi's StreamOptions.sessionId or "")`: the turn's slot in `lives`, `claims`, `served` and `pendingSteers`. */
-	key: string;
-	agent: AcpAgentConfig;
-	modelId: string;
-	acp: AcpClient;
-	sessionId: string;
+	readonly key: string;
+	readonly agent: AcpAgentConfig;
+	readonly modelId: string;
+	readonly acp: AcpClient;
+	readonly sessionId: string;
 	/** The session instance the turn set up; its prompts are refused once that one ended. */
-	instance: SessionInstance | undefined;
-	controller: AbortController;
+	readonly instance: SessionInstance | undefined;
+	readonly controller: AbortController;
 	/**
 	 * Removes the listener that aborts the turn with the signal of the Pi message last attached.
 	 * WARN: it must outlive that message: while Pi runs a Pi tool call between messages, it is the only
 	 * link that cancels the ACP turn. Only a new `attach`, `settleTurn` or the turn's replacement drops it.
 	 */
 	unbindAbort: (() => void) | undefined = undefined;
-	native: boolean;
-	steering: boolean;
+	readonly native: boolean;
+	readonly steering: boolean;
 	/** Events that arrived while no Pi message was attached (Pi was running tools). */
-	buffer: TurnEvent[] = [];
+	readonly buffer: TurnEvent[] = [];
 	attached: { consume: (event: TurnEvent) => void; finish: (outcome: TurnOutcome) => void } | null = null;
 	outcome: TurnOutcome | null = null;
 	/** Whether a `session/prompt` of this turn is in flight. */
@@ -114,21 +114,21 @@ export class LiveTurn {
 	 */
 	accepting: boolean = false;
 	/** Prompts to send, in order, once the running one ends (steering the agent could not take mid-turn). */
-	queued: TurnPrompt[] = [];
-	tools: Map<string, ToolEntry> = new Map();
+	readonly queued: TurnPrompt[] = [];
+	readonly tools: Map<string, ToolEntry> = new Map();
 	/**
 	 * Mirrored calls by the id Pi knows them by: unique per call, since ACP ids are unique per session at
 	 * best and Pi's tool results and `awaitTool` must find the one turn they belong to.
 	 */
-	mirrors: Map<string, ToolEntry> = new Map();
+	readonly mirrors: Map<string, ToolEntry> = new Map();
 	/** Pi tool calls still waiting for Pi's result; the agent may cancel one or end the turn first. */
-	piCalls: Map<string, PiCall> = new Map();
+	readonly piCalls: Map<string, PiCall> = new Map();
 	/** Every Pi tool call this turn handed to Pi: Pi answers each, even once its MCP request is gone. */
-	issued: Set<string> = new Set();
-	usage: Usage = zeroUsage();
+	readonly issued: Set<string> = new Set();
+	readonly usage: Usage = zeroUsage();
 	/** The agent's latest `usage_update.used`: what its context holds now. */
 	contextUsed: number | undefined = undefined;
-	onRawUpdate: ((params: unknown) => void) | undefined;
+	readonly onRawUpdate: ((params: unknown) => void) | undefined;
 	/** Told to the user when the turn ends in an error, after the error itself. */
 	notice: string | undefined = undefined;
 
