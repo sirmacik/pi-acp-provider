@@ -17,6 +17,7 @@ import {
 	type SyncState,
 } from "../src/session-sync.ts";
 import { messageKey, transcriptOf } from "../src/transcript.ts";
+import type { AcpContentBlock } from "../src/transcript.ts";
 
 let clock = 1_000;
 const user = (text: string): UserMessage => ({ role: "user", content: [{ type: "text", text }], timestamp: ++clock });
@@ -370,4 +371,82 @@ test("partsIn counts a rewritten block as not sent, and a rebuilt identical one 
 	assert.deepEqual(partsIn(prompt.parts, { prompt: rebuilt }), prompt.parts);
 	const rewritten = [prompt.blocks[0], { type: "text", text: "changed" }];
 	assert.deepEqual(partsIn(prompt.parts, { prompt: rewritten }), prompt.parts.slice(0, 1));
+});
+
+test("partsIn counts identical blocks as sent when every copy survives a rebuild, and neither when one is missing", () => {
+	const state = newSyncState("");
+	const steers = new PendingSteers();
+	const prompt = build(state, [user("continue"), user("continue")], { steers });
+	assert.equal(prompt.parts.length, 2);
+	const rebuilt = prompt.blocks.map((block) => ({ ...block }));
+	assert.deepEqual(partsIn(prompt.parts, { prompt: rebuilt }), prompt.parts);
+	assert.deepEqual(partsIn(prompt.parts, { prompt: rebuilt.slice(0, 1) }), [], "one copy for two blocks stays ambiguous");
+	assert.deepEqual(partsIn(prompt.parts, { prompt: [prompt.blocks[0], rebuilt[1]] }), prompt.parts, "a kept block and a copy cover both");
+	prompt.commit(partsIn(prompt.parts, { prompt: rebuilt }));
+	assert.equal(state.delivered.size, 2);
+	assert.equal(steers.recover(OWNER, [], state).length, 0, "nothing is held to be sent again as a late steer");
+});
+
+test("an empty user message is neither sent nor recorded", () => {
+	const state = newSyncState("");
+	const empty: UserMessage = { role: "user", content: [{ type: "text", text: "" }], timestamp: ++clock };
+	const blank: UserMessage = { role: "user", content: "", timestamp: ++clock };
+	const steers = new PendingSteers();
+	const none = buildPromptBlocks({
+		systemPromptMode: "prompt",
+		systemPrompt: "",
+		state,
+		messages: [empty, blank],
+		held: steers.recover(OWNER, [empty, blank], state),
+		images: false,
+		replyTimestamp: ++clock,
+		steers,
+		owner: OWNER,
+	});
+	assert.equal(none, null, "no prompt [] is built");
+	const one = user("one");
+	const prompt = build(state, [one, empty]);
+	assert.deepEqual(texts(prompt), ["one"]);
+	acceptAll(prompt);
+	assert.ok(state.delivered.has(messageKey(one)));
+	assert.ok(!state.delivered.has(messageKey(empty)), "the empty user is not recorded as delivered");
+});
+
+test("messageKey digests a message's content once", () => {
+	let reads = 0;
+	const content: AcpContentBlock[] = [{ type: "text", text: "cached" }];
+	const message = {
+		role: "user",
+		timestamp: ++clock,
+		get content() {
+			reads++;
+			return content;
+		},
+	} as UserMessage;
+	const key = messageKey(message);
+	assert.equal(messageKey(message), key);
+	assert.equal(messageKey(message), key);
+	assert.equal(reads, 1);
+	assert.equal(messageKey({ role: "user", content: [{ type: "text", text: "cached" }], timestamp: message.timestamp }), key, "a rebuilt copy keeps the key");
+});
+
+test("a recovered empty steer gets no part beside a nonempty prompt and is not recorded as delivered", () => {
+	const state = newSyncState("");
+	const steers = new PendingSteers();
+	const empty: UserMessage = { role: "user", content: [{ type: "text", text: "" }], timestamp: ++clock };
+	steers.hold(OWNER, [empty]);
+	const one = user("one");
+	const prompt = build(state, [empty, one], { steers });
+	assert.deepEqual(texts(prompt), ["one"], "no late-steer note and no empty block");
+	assert.ok(prompt.parts.every((part) => part.blocks.length > 0), "no zero-block part");
+	prompt.commit(partsIn(prompt.parts, { prompt: prompt.blocks }));
+	assert.ok(state.delivered.has(messageKey(one)));
+	assert.ok(!state.delivered.has(messageKey(empty)), "the empty steer is not recorded as delivered");
+});
+
+test("partsIn never counts a part without blocks as sent", () => {
+	let recorded = false;
+	const part = { blocks: [], sent: [], record: () => (recorded = true), omit: () => {}, steer: undefined };
+	assert.deepEqual(partsIn([part], { prompt: [] }), []);
+	assert.equal(recorded, false);
 });

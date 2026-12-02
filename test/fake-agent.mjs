@@ -93,6 +93,8 @@
  *   - FAKE_MCP_HTTP=1    advertises HTTP MCP support
  *   - FAKE_SYSPROMPT=1   advertises sessionCapabilities.systemPrompt
  *   - FAKE_STEERING=1    advertises and accepts `_session/steering`
+ *     FAKE_STEERING_RESULT=<json>  answers a steer of a running turn with that result instead,
+ *                   without taking the steer
  */
 
 import { spawn } from "node:child_process";
@@ -733,7 +735,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			}
 			const steerText = (message.params.prompt ?? []).map((block) => block?.text ?? "").join("");
 			const running = activePrompts.get(message.params.sessionId);
-			if (running && !running.finished) {
+			if (running && !running.finished && process.env.FAKE_STEERING_RESULT !== undefined) {
+				reply(message.id, JSON.parse(process.env.FAKE_STEERING_RESULT));
+			} else if (running && !running.finished) {
 				steered.push(steerText);
 				reply(message.id, { outcome: "steered" });
 			} else reply(message.id, { outcome: "promptRequired", reason: "noRunningTurn" });

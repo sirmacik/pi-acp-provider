@@ -750,6 +750,21 @@ test("steering reaches the running turn with _session/steering before the tool r
 	assert.match(last, /RESULT<<<echoed hi>>> STEERED<<<STEER-NOW>>>/);
 });
 
+for (const [label, result] of [
+	["null", "null"],
+	["an unknown shape", '{"status":"ok"}'],
+] as const) {
+	test(`a steering answer of ${label} is not taken as delivered, so the steer rides on the Pi tool result`, async () => {
+		const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEERING_RESULT: result } })]);
+		const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+		const first = await step(handle, messages);
+		messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+		const last = textOf(await step(handle, messages));
+		assert.match(last, /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW[\s\S]*<\/user-message>>>>/);
+		assert.doesNotMatch(last, /STEERED/);
+	});
+}
+
 test("without steering support, a steer rides on the Pi tool result", async () => {
 	const handle = makeProvider([agent()]);
 	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];

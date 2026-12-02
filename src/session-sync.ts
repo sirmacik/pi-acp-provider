@@ -177,8 +177,9 @@ function promptPart(blocks: AcpContentBlock[], record: () => void, options: { om
 
 /**
  * WHY: an `onPayload` hook may keep, rebuild or rewrite blocks. A kept block is the same object and must
- * be unchanged; a rebuilt one is matched by value only when no other block of the prompt has that value,
- * since it cannot tell which of two identical blocks it stands for.
+ * be unchanged; rebuilt ones are matched by value only when the payload has exactly as many copies of a
+ * value as the prompt has blocks of it that were not kept, since a copy cannot tell which of several
+ * identical blocks it stands for. When every copy survives, identical blocks are interchangeable.
  * WARN: a part a hook rewrote, or an ambiguous one, counts as not sent: wrongly sending again is
  * recoverable, wrongly recording delivery loses the content.
  */
@@ -194,13 +195,20 @@ export function partsIn(parts: readonly PromptPart[], payload: unknown): PromptP
 			rebuilt.set(text, (rebuilt.get(text) ?? 0) + 1);
 		}
 	}
-	const owners = new Map<string, number>();
-	for (const text of parts.flatMap((part) => part.sent)) owners.set(text, (owners.get(text) ?? 0) + 1);
+	const keptUnchanged = (block: AcpContentBlock, text: string): boolean => kept.has(block) && JSON.stringify(block) === text;
+	const missing = new Map<string, number>();
+	for (const part of parts) {
+		part.blocks.forEach((block, index) => {
+			const text = part.sent[index]!;
+			if (!keptUnchanged(block, text)) missing.set(text, (missing.get(text) ?? 0) + 1);
+		});
+	}
 	return parts.filter((part) =>
+		part.blocks.length > 0 &&
 		part.blocks.every((block, index) => {
 			const text = part.sent[index]!;
-			if (kept.has(block)) return JSON.stringify(block) === text;
-			return owners.get(text) === 1 && rebuilt.get(text) === 1;
+			if (kept.has(block)) return keptUnchanged(block, text);
+			return rebuilt.get(text) === missing.get(text);
 		}),
 	);
 }
@@ -240,8 +248,10 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 			: "Instructions from Pi, the host application you run in. Follow them together with your own:";
 		parts.push(promptPart([tagged("system-instructions", systemPrompt, intro)], () => (state.systemPrompt = systemPrompt)));
 	}
-	const isHeld = (candidate: Message): boolean => held.some((steer) => steer.key === messageKey(candidate));
-	const late = held.filter((steer) => !isDropped(steer));
+	const heldKeys = new Set(held.map((steer) => steer.key));
+	const isHeld = (candidate: Message): boolean => heldKeys.has(messageKey(candidate));
+	// WHY: a steer or user with nothing to send (empty text) has no block to carry it, so it is never recorded as delivered.
+	const late = held.filter((steer) => !isDropped(steer) && userBlocks(steer.message, images).length > 0);
 	const requestUserSet = new Set<Message>(users);
 	const history = messages.slice(0, messages.length - tail.length);
 	const anchorIndex = state.anchor === undefined ? -1 : history.findLastIndex((candidate) => candidate.role === "assistant" && candidate.timestamp === state.anchor);
@@ -271,7 +281,7 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 		const record = (): void => steers.deliver(owner, state, [steer.key]);
 		parts.push(promptPart(userBlocks(steer.message, images), record, { steer: steer.key }));
 	}
-	const sendable = users.filter((user) => !isHeld(user));
+	const sendable = users.filter((user) => !isHeld(user) && userBlocks(user, images).length > 0);
 	const fresh = sendable.filter((user) => !state.delivered.has(messageKey(user)));
 	// WHY: with nothing new, the request is Pi retrying the last one; a recovered steer is new enough.
 	const sentUsers = fresh.length > 0 || late.length > 0 ? fresh : sendable.slice(-1);
