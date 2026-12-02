@@ -104,7 +104,7 @@ export class LiveTurn {
 	readonly steering: boolean;
 	/** Events that arrived while no Pi message was attached (Pi was running tools). */
 	readonly buffer: TurnEvent[] = [];
-	attached: { consume: (event: TurnEvent) => void; finish: (outcome: TurnOutcome) => void } | null = null;
+	attached: { consume: (event: TurnEvent) => void; finish: (outcome: TurnOutcome) => void; displace: () => void } | null = null;
 	outcome: TurnOutcome | null = null;
 	/** Whether a `session/prompt` of this turn is in flight. */
 	running: boolean = false;
@@ -301,6 +301,8 @@ export function createTurnLifecycle({ lives, claims, pendingSteers, syncOf, repo
 
 	/** Streams the turn into one Pi message until the next tool call or the end of the turn. */
 	function attach(turn: LiveTurn, writer: MessageWriter, signal: AbortSignal | undefined): void {
+		// WHY: only one Pi message streams a turn; one it replaces would otherwise never end.
+		turn.attached?.displace();
 		bindAbort(turn, turn.outcome ? undefined : signal);
 		const renderTool = createToolRenderer((text) => writer.append("text", text));
 		let ended = false;
@@ -349,13 +351,19 @@ export function createTurnLifecycle({ lives, claims, pendingSteers, syncOf, repo
 			else finishTurn(writer, turn.agent, outcome.result.stopReason, turn.usage);
 			noteStreamed(syncOf(turn), writer.message);
 		};
+		const displace = (): void => {
+			if (ended) return;
+			ended = true;
+			turn.attached = null;
+			writer.fail("aborted", "Another request continued this ACP turn.");
+		};
 		while (turn.buffer.length > 0 && !ended) consume(turn.buffer.shift()!);
 		if (ended) return;
 		if (turn.outcome) {
 			finish(turn.outcome);
 			return;
 		}
-		turn.attached = { consume, finish };
+		turn.attached = { consume, finish, displace };
 	}
 
 	function settleTurn(turn: LiveTurn, outcome: TurnOutcome): void {

@@ -52,6 +52,7 @@ import {
 	autoApprove,
 	autoReject,
 	errorMessage,
+	isRecord,
 	parsePermissionRequest,
 	type AcpAgentInfo,
 	type AcpCommand,
@@ -314,22 +315,13 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 
 	async function runTurn(
 		stream: AssistantMessageEventStream,
+		writer: MessageWriter,
 		model: Model<Api>,
 		context: TranscriptContext,
 		streamOptions: StreamOptions | undefined,
 	): Promise<void> {
 		const signal = streamOptions?.signal;
-		const message: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: zeroUsage(),
-			stopReason: "pending",
-			timestamp: Date.now(),
-		};
-		const writer = createMessageWriter(stream, message);
+		const { message } = writer;
 		const target = parseModelId(model.id, agents);
 		if (!target) {
 			writer.fail("error", `Unknown ACP agent '${model.id}'. Configure it under "acp.agents" in ~/.pi/agent/settings.json.`);
@@ -419,6 +411,11 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			const defaultPayload = { sessionId, prompt: prompt.blocks };
 			// WHY: a superseded request must end now, not once its hook returns.
 			payload = (await abortable(Promise.resolve(streamOptions?.onPayload?.(defaultPayload, model)), setupSignal)) ?? defaultPayload;
+			// WHY: the turn, its routing and its sync state belong to `sessionId`; a payload naming another
+			// session would put this prompt into a conversation that never asked for it.
+			if (isRecord(payload) && payload.sessionId !== sessionId) {
+				throw new Error(`An onPayload hook changed the ACP sessionId of ${agent.name}'s prompt; the request was not sent.`);
+			}
 			sent = partsIn(prompt.parts, payload);
 			setupSignal.throwIfAborted();
 			// WHY: checked before the turn is published: while the hook ran, the agent may have restarted
@@ -566,9 +563,28 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		streamOptions?: StreamOptions,
 	): AssistantMessageEventStream => {
 		const events = createAssistantMessageEventStream();
-		runTurn(events, model, context, streamOptions).catch((error: unknown) =>
-			log?.(`stream crashed: ${errorMessage(error)}`),
-		);
+		const writer = createMessageWriter(events, {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: zeroUsage(),
+			stopReason: "pending",
+			timestamp: Date.now(),
+		});
+		// WARN: Pi waits for `done` or `error`, so whatever runTurn throws must still end the stream, first;
+		// neither an unprintable error nor a throwing logger may stop that or escape as an unhandled rejection.
+		runTurn(events, writer, model, context, streamOptions).catch((error: unknown) => {
+			let text = "The request failed.";
+			try {
+				text = errorMessage(error);
+			} catch {}
+			writer.fail("error", text);
+			try {
+				log?.(`stream crashed: ${text}`);
+			} catch {}
+		});
 		return events;
 	};
 

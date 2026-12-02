@@ -1261,3 +1261,107 @@ test("a hook that aborts its request and rejects ends the stream as aborted with
 		process.off("unhandledRejection", record);
 	}
 });
+
+/** The stream's events, or "open" when it has not ended within `ms`. */
+async function settledWithin(stream: AssistantMessageEventStream, ms = 2000): Promise<AssistantMessageEvent[] | "open"> {
+	let timer: NodeJS.Timeout | undefined;
+	const open = new Promise<"open">((resolve) => (timer = setTimeout(() => resolve("open"), ms)));
+	try {
+		return await Promise.race([collect(stream), open]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+for (const [label, log] of [
+	["a logging", (_message: string) => {}],
+	["a throwing", (message: string) => {
+		if (message.startsWith("stream crashed")) throw new Error("logger exploded");
+	}],
+] as const) {
+	test(`a request that throws after the stream started ends the stream with an error, with ${label} logger`, async () => {
+		const unhandled: unknown[] = [];
+		const record = (reason: unknown): void => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", record);
+		try {
+			const logged: string[] = [];
+			const handle = makeProvider(undefined, {
+				nativeTools: () => {
+					throw new Error("nativeTools exploded");
+				},
+				log: (message) => {
+					logged.push(message);
+					log(message);
+				},
+			});
+			const events = await settledWithin(handle.provider.streamSimple(firstModel(handle), userContext("ECHO boom"), {}));
+			assert.notEqual(events, "open", "the stream must end");
+			const last = events === "open" ? undefined : events.at(-1);
+			assert.ok(last?.type === "error", `the stream ends with ${last?.type}`);
+			assert.equal(last.reason, "error");
+			assert.match(last.error.errorMessage ?? "", /nativeTools exploded/);
+			assert.ok(logged.includes("stream crashed: nativeTools exploded"), "the crash is still logged");
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.deepEqual(unhandled.map(String), []);
+		} finally {
+			process.off("unhandledRejection", record);
+		}
+	});
+}
+
+test("native tools: a second request continuing the same live turn ends the first one's stream", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const handle = makeProvider([fakeAgent({ env: { FAKE_GATE_DIR: gateDir } })], { nativeTools: () => true });
+	const model = firstModel(handle);
+	const options = { sessionId: "conv" };
+	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "HOLD go" }], timestamp: Date.now() }];
+	const first = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), options))).at(-1);
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	const call = first.message.content.at(-1);
+	assert.ok(call?.type === "toolCall");
+	messages.push(first.message, {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: [{ type: "text", text: "still running" }],
+		isError: false,
+		timestamp: Date.now(),
+	} as Message);
+	const displaced = settledWithin(handle.provider.streamSimple(model, normalizeContext({ messages }), options));
+	const current = collect(handle.provider.streamSimple(model, normalizeContext({ messages }), options));
+	const ended = await displaced;
+	assert.notEqual(ended, "open", "the displaced stream must end while the turn still runs");
+	const displacedLast = ended === "open" ? undefined : ended.at(-1);
+	assert.ok(displacedLast?.type === "error", `the displaced stream ends with ${displacedLast?.type}`);
+	assert.equal(displacedLast.reason, "aborted");
+	writeFileSync(join(gateDir, "release"), "");
+	const last = (await current).at(-1);
+	assert.ok(last?.type === "done" && last.reason === "stop", `the current stream ends with ${last?.type}`);
+	assert.match(messageText(last.message), /Hello world #0$/);
+});
+
+test("an onPayload hook that names another session fails the request without sending it there", async () => {
+	const handle = makeProvider();
+	const model = firstModel(handle);
+	const history: Message[] = [{ role: "user", content: [{ type: "text", text: "ECHO mine" }], timestamp: Date.now() }];
+	const own = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
+	assert.ok(own?.type === "done");
+	assert.match(messageText(own.message), /^ECHO\[sess-1\]/);
+	const hijack = (
+		await collect(
+			handle.provider.streamSimple(model, userContext("ECHO hijack"), {
+				sessionId: "conv-b",
+				onPayload: (payload) => ({ ...(payload as object), sessionId: "sess-1" }),
+			}),
+		)
+	).at(-1);
+	assert.ok(hijack?.type === "error", `the redirected request ends with ${hijack?.type}`);
+	assert.match(hijack.error.errorMessage ?? "", /changed the ACP sessionId/);
+	history.push(own.message, { role: "user", content: [{ type: "text", text: "count" }], timestamp: Date.now() + 1 });
+	const after = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
+	assert.ok(after?.type === "done");
+	assert.match(messageText(after.message), /Hello world #1$/, "only conv-a's own prompts reached the agent");
+});
