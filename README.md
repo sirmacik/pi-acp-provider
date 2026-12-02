@@ -253,7 +253,8 @@ Global keys:
   the raw input and full output. The title and input are saved with the tool
   call in Pi's session file, so values that look like credentials (the whole
   value of `Authorization`, `Cookie` and API-key headers, bearer tokens,
-  `token=`/`api_key=`-style pairs including whole quoted values,
+  `token=`/`api_key=`-style pairs including whole quoted values, also
+  across lines (a value whose quote never closes is redacted to the end),
   secret-named fields such as `GITHUB_TOKEN`) are replaced with `[redacted]`
   first, in the title as in the input; inputs over 4000 characters are not
   kept, and are dropped before redaction. Tool titles shown inline (with

@@ -21,6 +21,19 @@
  *   - "SECRETINPUT" gives tool call "t1" a rawInput holding a bearer token, a cookie header, a token= query,
  *                   a Digest Authorization header with escaped quotes, a quoted password with spaces and
  *                   an escaped quote, and an API_KEY env value, and titles it with the bearer-token command
+ *   - "SECRETPEM:<case>"  titles tool call "t1" with a multi-line quoted credential and gives it the same
+ *                   command as rawInput; <case> is pem (a heredoc writing a private key), cookie (a key whose
+ *                   body holds a Cookie line), header (a quoted Authorization header over two lines), typo
+ *                   (an unclosed password quote before an unclosed key), closed (the same, the key closed),
+ *                   mixed (an unclosed double quote before a single-quoted key holding a double quote) or
+ *                   scheme (a bare password=Bearer <token> argument), adjacent (password=Basic with no
+ *                   token, followed by a quoted --token argument), spaced (password=Basic followed by
+ *                   api_key= and a quoted two-line value), hyphen (a Bearer token starting with '-') ,
+ *                   shell (password=Bearer <token> closed by a shell quote), padded (password=Bearer with
+ *                   a token ending in "token=") or standalone (a bare Bearer before api_key= and a quoted
+ *                   two-line value), emptycookie (password= with no value before a Cookie line whose
+ *                   quoted value spans two lines) or emptybasic (password= with no value before an
+ *                   Authorization: Basic line)
  *   - "HOLD"        holds tool call "t1" in progress until the file FAKE_GATE_DIR/release exists
  *                   (up to 10s; past that the reply starts "HOLD-TIMEOUT"), then goes on as usual
  *   - "UNFINISHED"  reports tool call "u1" in progress with output "building...", and after 200ms
@@ -607,14 +620,34 @@ async function handlePrompt(message) {
 		if (turn.finished || turn.cancelled) return;
 	}
 
+	const pem = {
+		pem: 'cat > .env <<EOF\nPRIVATE_KEY="-----BEGIN KEY-----\nMIIEpemline1\npemline2end\n-----END KEY-----"\nEOF',
+		cookie: 'PRIVATE_KEY="fixture-first\nfixture-cookie-body\nCookie: fixture-demo"',
+		header: 'curl -H "Authorization: Bearer fixture-auth-1\nfixture-auth-2" https://api.test',
+		typo: 'password="fixture-misquoted\nPRIVATE_KEY="fixture-first\nfixture-typo-body',
+		closed: 'password="fixture-misquoted\nPRIVATE_KEY="fixture-first\nfixture-typo-body"\nnext',
+		mixed: `password="fixture-misquoted\nPRIVATE_KEY='fixture-first"inside\nfixture-mixed-body'`,
+		scheme: "deploy --password=Bearer fixture-scheme-token --host h",
+		adjacent: 'deploy --password=Basic --token="fixture-adjacent token" --host h',
+		spaced: 'password=Basic api_key= "fixture-spaced-1\nfixture-spaced-2"',
+		hyphen: "password=Bearer -fixture-hyphen-token",
+		shell: "sh -c 'deploy --password=Bearer fixture-shell-token'",
+		padded: "deploy --password=Bearer fixture-paddedtoken= --host h",
+		standalone: 'curl -H "X: y" -d Bearer api_key="fixture-standalone-1\nfixture-standalone-2"',
+		emptycookie: 'password=\nCookie: sid="fixture-first\nfixture-second"',
+		emptybasic: "password=\nAuthorization: Basic fixture-basic-secret",
+	}[text.match(/SECRETPEM:(\w+)/)?.[1] ?? ""];
 	const steps = [
 		{ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Considering the request... " } },
 		{
 			sessionUpdate: "tool_call",
 			toolCallId: "t1",
-			title: text.includes("SECRETINPUT") ? "curl -H 'Authorization: Bearer sk-live-123' https://api.test/v1" : "grep for secrets",
+			title: text.includes("SECRETINPUT")
+				? "curl -H 'Authorization: Bearer sk-live-123' https://api.test/v1"
+				: pem ?? "grep for secrets",
 			kind: "search",
 			status: "pending",
+			...(pem ? { rawInput: { command: pem } } : {}),
 			...(text.includes("SECRETINPUT") ? {
 						rawInput: {
 							command: "curl -H 'Authorization: Bearer sk-live-123' -H 'Cookie: session=cookie-321; theme=dark' 'https://api.test/v1?token=tok-456'",

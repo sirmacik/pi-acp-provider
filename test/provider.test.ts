@@ -1554,6 +1554,83 @@ test("native tools: a quoted credential is redacted whole, spaces and escaped qu
 	assert.equal(redactSecrets(`?authorization=tok&a=1`), `?authorization=[redacted]&a=1`);
 });
 
+for (const [shape, redacted, secrets] of [
+	["pem", 'cat > .env <<EOF\nPRIVATE_KEY="[redacted]"\nEOF', ["BEGIN KEY", "MIIEpemline1", "pemline2end", "END KEY"]],
+	["cookie", 'PRIVATE_KEY="[redacted]"', ["fixture-first", "fixture-cookie-body", "fixture-demo"]],
+	["header", 'curl -H "Authorization: [redacted]" https://api.test', ["fixture-auth-1", "fixture-auth-2"]],
+	["typo", 'password="[redacted]"', ["fixture-misquoted", "fixture-first", "fixture-typo-body"]],
+	["closed", 'password="[redacted]"\nnext', ["fixture-misquoted", "fixture-first", "fixture-typo-body"]],
+	["mixed", 'password="[redacted]"', ["fixture-misquoted", "fixture-first", "inside", "fixture-mixed-body"]],
+	["scheme", "deploy --password=[redacted] --host h", ["Bearer", "fixture-scheme-token"]],
+	["adjacent", 'deploy --password=[redacted] --token="[redacted]" --host h', ["Basic", "fixture-adjacent"]],
+	["spaced", 'password=[redacted] api_key= "[redacted]"', ["Basic", "fixture-spaced"]],
+	["hyphen", "password=[redacted]", ["Bearer", "fixture-hyphen-token"]],
+	["shell", "sh -c 'deploy --password=[redacted]'", ["Bearer", "fixture-shell-token"]],
+	["padded", "deploy --password=[redacted] --host h", ["Bearer", "fixture-paddedtoken"]],
+	["standalone", 'curl -H "X: y" -d Bearer api_key="[redacted]"', ["fixture-standalone"]],
+	["emptycookie", "password=\nCookie: [redacted]", ["fixture-first", "fixture-second"]],
+	["emptybasic", "password=\nAuthorization: [redacted]", ["Basic", "fixture-basic-secret"]],
+] as const) {
+	test(`native tools: a multi-line or overlapping credential (${shape}) is redacted whole in the saved input and title`, async () => {
+		const handle = makeProvider(undefined, { nativeTools: () => true });
+		const { finals, results } = await nativeTurn(handle, `SECRETPEM:${shape} go`);
+		const first = finals[0];
+		assert.ok(first?.type === "done" && first.reason === "toolUse");
+		const saved = JSON.stringify(first.message);
+		for (const secret of secrets) assert.doesNotMatch(saved, new RegExp(secret), `${secret} is saved`);
+		assert.deepEqual((results[0]?.args as { input: unknown }).input, { command: redacted });
+		assert.equal((results[0]?.args as { title: unknown }).title, redacted);
+	});
+}
+
+test("native tools: a quote that never closes is redacted to the end of the text", () => {
+	assert.equal(redactSecrets(`secret="never closed\nnext line`), `secret="[redacted]"`);
+	assert.equal(redactSecrets(`Cookie: a=1; b="x\ny-body"\nHost: h`), `Cookie: [redacted]\nHost: h`);
+	assert.equal(redactSecrets(`password='typo\nPRIVATE_KEY="first'inside\nbody"`), `password='[redacted]'`);
+	assert.equal(redactSecrets(`password="a KEY='b' c" next`), `password="[redacted]" next`);
+	assert.equal(redactSecrets(`token: basic abc== next`), `token: [redacted] next`);
+	assert.equal(redactSecrets(`--password=Basic --token=t2 --host h`), `--password=[redacted] --token=[redacted] --host h`);
+	assert.equal(redactSecrets(`password=Basic api_key='k y'`), `password=[redacted] api_key='[redacted]'`);
+	assert.equal(redactSecrets(`password=Basic api_key = "a\nb"`), `password=[redacted] api_key = "[redacted]"`);
+	assert.equal(redactSecrets(`password=Basic bearer abc`), `password=[redacted] bearer [redacted]`);
+	assert.equal(redactSecrets(`password=Bearer --opt x`), `password=[redacted] x`);
+	assert.equal(redactSecrets(`password=Bearer abc&token=t`), `password=[redacted]&token=[redacted]`);
+	assert.equal(redactSecrets(`password=Bearer xtoken== next`), `password=[redacted] next`);
+	assert.equal(redactSecrets(`Authorization: Bearer abctoken=`), `Authorization: [redacted]`);
+	assert.equal(redactSecrets(`Bearer fixturetoken= x`), `Bearer [redacted] x`);
+	assert.equal(redactSecrets(`Bearer api_key= "a\nb" tail`), `Bearer api_key= "[redacted]" tail`);
+	assert.equal(redactSecrets(`Bearer --token=t2 x`), `Bearer --token=[redacted] x`);
+	assert.equal(redactSecrets(`Bearer xtoken=abc`), `Bearer [redacted]token=[redacted]`);
+});
+
+test("native tools: redaction stays linear when quoted values span, chain or never close", () => {
+	// WHY: a quoted value is searched for across lines and through the credentials it runs into, so no start may rescan the rest.
+	for (const text of [
+		'password="x\n'.repeat(6_000),
+		"secret='\\\n".repeat(6_000),
+		'token="'.repeat(10_000),
+		'PRIVATE_KEY="'.repeat(6_000),
+		`password="a\n${"api_key='b\n".repeat(6_000)}`,
+		`Cookie: "${'token="'.repeat(8_000)}`,
+		`password="${"KEY='".repeat(10_000)}`,
+		`password="${`KEY='a"b' `.repeat(6_000)}`,
+		"password=Bearer ".repeat(5_000),
+		`password=Basic ${"a-".repeat(30_000)}"`,
+		`password=Bearer ${"api_keyx".repeat(8_000)}`,
+		`password=Bearer ${"//a".repeat(20_000)}`,
+		`password=Bearer ${"tokentoken".repeat(6_000)}${" ".repeat(10_000)}x`,
+		`Bearer ${"token=".repeat(10_000)}`,
+		"Bearer api_key= ".repeat(5_000),
+		'"Cookie:'.repeat(8_000),
+		"Cookie: x\n".repeat(7_000),
+	]) {
+		const started = performance.now();
+		redactSecrets(text);
+		const elapsed = performance.now() - started;
+		assert.ok(elapsed < 1000, `redacting ${text.length} characters took ${Math.round(elapsed)} ms`);
+	}
+});
+
 test("native tools: redaction takes linear time on long runs of word characters", () => {
 	// WHY: the bound is generous so a slow machine does not flake; the quadratic pattern took seconds on 60,000.
 	for (const run of ["a".repeat(60_000), "0f".repeat(30_000), "a-_b".repeat(15_000)]) {
@@ -1567,19 +1644,19 @@ test("native tools: redaction takes linear time on long runs of word characters"
 });
 
 test("native tools: an input too large to keep is dropped before any redaction runs", () => {
-	const replace = RegExp.prototype[Symbol.replace];
+	const exec = RegExp.prototype.exec;
 	let redactions = 0;
-	RegExp.prototype[Symbol.replace] = function (this: RegExp, ...args: unknown[]) {
+	RegExp.prototype.exec = function (this: RegExp, ...args: unknown[]) {
 		redactions++;
-		return Reflect.apply(replace, this, args) as string;
-	} as typeof replace;
+		return Reflect.apply(exec, this, args) as RegExpExecArray | null;
+	};
 	try {
 		assert.equal(compactInput({ command: `curl -H 'Authorization: Bearer sk-1' ${"x".repeat(5_000)}` }), undefined);
 		assert.equal(redactions, 0, "the oversized input was redacted");
 		assert.deepEqual(compactInput({ command: "curl -H 'Authorization: Bearer sk-1'" }), { command: "curl -H 'Authorization: [redacted]'" });
 		assert.ok(redactions > 0);
 	} finally {
-		RegExp.prototype[Symbol.replace] = replace;
+		RegExp.prototype.exec = exec;
 	}
 });
 
