@@ -1,7 +1,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -840,6 +840,52 @@ test("steering reaches the running turn with _session/steering before the tool r
 	const last = textOf(await step(handle, messages));
 	assert.match(last, /RESULT<<<echoed hi>>> STEERED<<<STEER-NOW>>>/);
 });
+
+test("a steer two overlapping continuations both carry reaches the agent once", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const first = await step(handle, messages);
+	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const context = normalizeContext({ tools: [echoTool], messages });
+	const older = collect(handle.provider.streamSimple(model(handle), context, {}));
+	await until(() => existsSync(join(gateDir, "steer-arrived")), "the older continuation's steer reaches the agent");
+	const newer = collect(handle.provider.streamSimple(model(handle), context, {}));
+	writeFileSync(join(gateDir, "steer-release"), "");
+	const olderLast = (await older).at(-1);
+	assert.ok(olderLast?.type === "error" && olderLast.reason === "aborted", `the older continuation ends with ${olderLast?.type}`);
+	const newerLast = (await newer).at(-1);
+	assert.ok(newerLast?.type === "done", `the newer continuation ends with ${newerLast?.type}`);
+	assert.match(textOf(newerLast.message), /RESULT<<<echoed hi>>> STEERED<<<STEER-NOW>>>$/, "one steering request carried the steer");
+});
+
+for (const [label, refusal] of [
+	["fails", "error"],
+	["is refused", '{"outcome":"promptRequired","reason":"noRunningTurn"}'],
+] as const) {
+	test(`when an older continuation's steering request ${label}, the newer one waits for it and the steer rides on the tool result`, async (t) => {
+		const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+		t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+		const env = { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_STEER_GATE_REFUSAL: refusal, FAKE_GATE_DIR: gateDir };
+		const handle = makeProvider([agent({ env })]);
+		const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+		const first = await step(handle, messages);
+		messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+		const context = normalizeContext({ tools: [echoTool], messages });
+		const older = collect(handle.provider.streamSimple(model(handle), context, {}));
+		await until(() => existsSync(join(gateDir, "steer-arrived")), "the older continuation's steer reaches the agent");
+		const newer = collect(handle.provider.streamSimple(model(handle), context, {}));
+		writeFileSync(join(gateDir, "steer-release"), "");
+		const olderLast = (await older).at(-1);
+		assert.ok(olderLast?.type === "error" && olderLast.reason === "aborted", `the older continuation ends with ${olderLast?.type}`);
+		const newerLast = (await newer).at(-1);
+		assert.ok(newerLast?.type === "done", `the newer continuation ends with ${newerLast?.type}`);
+		const last = textOf(newerLast.message);
+		assert.match(last, /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW[\s\S]*<\/user-message>>>>/);
+		assert.doesNotMatch(last, /STEERED/);
+	});
+}
 
 for (const [label, result] of [
 	["null", "null"],

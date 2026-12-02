@@ -198,13 +198,22 @@ export function partsIn(parts: readonly PromptPart[], payload: unknown): PromptP
  */
 export function partsInSerialized(parts: readonly PromptPart[], prompt: readonly { block: unknown; text: string | undefined }[]): PromptPart[] {
 	const ours = new Set<unknown>(parts.flatMap((part) => part.blocks));
-	const kept = new Map<unknown, (string | undefined)[]>();
+	// WHY: a kept block is unchanged only if every occurrence reads the same, so the first text and whether
+	// any later one differs say as much as the full list, in time linear in the prompt.
+	const kept = new Map<unknown, { text: string | undefined; same: boolean }>();
 	const rebuilt = new Map<string | undefined, number>();
 	for (const { block, text } of prompt) {
-		if (ours.has(block)) kept.set(block, [...(kept.get(block) ?? []), text]);
-		else rebuilt.set(text, (rebuilt.get(text) ?? 0) + 1);
+		if (!ours.has(block)) rebuilt.set(text, (rebuilt.get(text) ?? 0) + 1);
+		else {
+			const seen = kept.get(block);
+			if (seen === undefined) kept.set(block, { text, same: true });
+			else if (seen.text !== text) seen.same = false;
+		}
 	}
-	const keptUnchanged = (block: AcpContentBlock, text: string): boolean => kept.get(block)?.every((sent) => sent === text) === true;
+	const keptUnchanged = (block: AcpContentBlock, text: string): boolean => {
+		const seen = kept.get(block);
+		return seen !== undefined && seen.same && seen.text === text;
+	};
 	const missing = new Map<string, number>();
 	for (const part of parts) {
 		part.blocks.forEach((block, index) => {
@@ -293,10 +302,11 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 	const sendable = users.filter((user) => !isHeld(user) && userBlocks(user, images).length > 0);
 	const fresh = sendable.filter((user) => !state.delivered.has(messageKey(user)));
 	// WHY: with nothing new, the request is Pi retrying the last one; a recovered steer is new enough. It is
-	// a retry only when the newest user was already delivered: a newer user with nothing to send (empty
-	// text) is a new request, and must not replay the delivered one, which may have had side effects.
-	const newest = users.filter((user) => !isHeld(user)).at(-1);
-	const retried = newest !== undefined && state.delivered.has(messageKey(newest)) ? [newest] : [];
+	// a retry only when the newest user, held steers included, was already delivered: a newer user with
+	// nothing to send (empty text, or a dropped steer) is a new request, and must not replay the delivered
+	// one, which may have had side effects.
+	const newest = users.at(-1);
+	const retried = newest !== undefined && !isHeld(newest) && state.delivered.has(messageKey(newest)) ? [newest] : [];
 	const sentUsers = fresh.length > 0 || late.length > 0 ? fresh : retried;
 	if (sentUsers.length === 0 && late.length === 0) return null;
 	for (const user of sentUsers) {

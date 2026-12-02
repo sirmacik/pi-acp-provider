@@ -117,6 +117,8 @@
  *                   without taking the steer
  *     FAKE_STEER_GATE=1  on a steer of a running turn, creates FAKE_GATE_DIR/steer-arrived and holds
  *                   the answer until FAKE_GATE_DIR/steer-release exists
+ *     FAKE_STEER_GATE_REFUSAL=error|<json>  with FAKE_STEER_GATE, does not take the steer and, once
+ *                   released, answers with an RPC error or that result instead
  */
 
 import { spawn } from "node:child_process";
@@ -813,9 +815,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			if (running && !running.finished && process.env.FAKE_STEERING_RESULT !== undefined) {
 				reply(message.id, JSON.parse(process.env.FAKE_STEERING_RESULT));
 			} else if (running && !running.finished && process.env.FAKE_STEER_GATE === "1") {
-				steered.push(steerText);
+				const refusal = process.env.FAKE_STEER_GATE_REFUSAL;
+				if (refusal === undefined) steered.push(steerText);
 				writeFileSync(`${process.env.FAKE_GATE_DIR}/steer-arrived`, "");
-				void gate("steer-release").then(() => reply(message.id, { outcome: "steered" }));
+				void gate("steer-release").then(() => {
+					if (refusal === undefined) reply(message.id, { outcome: "steered" });
+					else if (refusal === "error") replyError(message.id, -32603, "fake steering failure");
+					else reply(message.id, JSON.parse(refusal));
+				});
 			} else if (running && !running.finished) {
 				steered.push(steerText);
 				reply(message.id, { outcome: "steered" });

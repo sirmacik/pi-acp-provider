@@ -133,6 +133,8 @@ export class LiveTurn {
 	notice: string | undefined = undefined;
 	/** A token of the newest Pi request continuing this turn: only that one may attach once its awaits resume. */
 	continuation: object | undefined = undefined;
+	/** The `_session/steering` request a continuation has out, and whether the agent took its steers. */
+	steeringRequest: { steers: readonly UserMessage[]; steered: Promise<boolean> } | undefined = undefined;
 
 	constructor(setup: LiveTurnSetup) {
 		this.key = setup.key;

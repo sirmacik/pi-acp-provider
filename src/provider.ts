@@ -504,24 +504,38 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		const results = tail.filter(
 			(candidate): candidate is ToolResultMessage => candidate.role === "toolResult" && turn.piCalls.has(candidate.toolCallId),
 		);
-		const steers = tail.filter(
-			(candidate): candidate is UserMessage =>
-				candidate.role === "user" && !state?.delivered.has(messageKey(candidate)) && !pendingSteers.has(turn.key, messageKey(candidate)),
-		);
+		// WHY: an older continuation's steering request may still be out with steers this tail carries too. They
+		// stay held meanwhile, so they are not sent twice; this one waits for the answer before it hands the tool
+		// results over, so the agent has the steer first, and if the agent refused it, falls back for them.
+		let refused: UserMessage[] = [];
+		const out = turn.steeringRequest;
+		if (out) {
+			const steered = await out.steered;
+			if (!isNewest()) return;
+			const inTail = new Set(tail.map(messageKey));
+			if (!steered) refused = out.steers.filter((steer) => inTail.has(messageKey(steer)) && !state?.delivered.has(messageKey(steer)));
+		}
+		const steers = [
+			...refused,
+			...tail.filter(
+				(candidate): candidate is UserMessage =>
+					candidate.role === "user" && !state?.delivered.has(messageKey(candidate)) && !pendingSteers.has(turn.key, messageKey(candidate)),
+			),
+		];
 		const steerKeys = steers.map(messageKey);
 		const image = turn.acp.info?.capabilities.image === true;
 		const steerBlocks = steers.flatMap((steer) => userBlocks(steer, image));
 
 		let steerDelivered = steerBlocks.length === 0;
 		// The steer goes first, so the agent has it queued before it reads the tool results.
-		if (!steerDelivered && turn.steering && turn.running) {
-			try {
-				steerDelivered = (await turn.acp.steer(turn.sessionId, steerBlocks)) === "steered";
-				if (steerDelivered) pendingSteers.deliver(turn.key, state, steerKeys);
-			} catch (error) {
-				log?.(`${turn.agent.id}: _session/steering failed, falling back: ${errorMessage(error)}`);
-			}
-			// WHY: a newer request continued the turn meanwhile and already handled this tail's results and steers.
+		if (!steerDelivered && refused.length === 0 && turn.steering && turn.running) {
+			pendingSteers.hold(turn.key, steers);
+			const request = { steers, steered: steerOnce(turn, steerBlocks) };
+			turn.steeringRequest = request;
+			steerDelivered = await request.steered;
+			if (turn.steeringRequest === request) turn.steeringRequest = undefined;
+			if (steerDelivered) pendingSteers.deliver(turn.key, state, steerKeys);
+			// WHY: a newer request continued the turn meanwhile; it waited for this answer and handles this tail's results and steers.
 			if (!isNewest()) return;
 		}
 		for (const [index, result] of results.entries()) {
@@ -554,6 +568,16 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			commit: () => pendingSteers.deliver(turn.key, syncOf(turn), steerKeys),
 			steers: steerKeys,
 		});
+	}
+
+	/** Whether the agent took `blocks` as a steer of its running turn; a failed request counts as refused. */
+	async function steerOnce(turn: LiveTurn, blocks: unknown[]): Promise<boolean> {
+		try {
+			return (await turn.acp.steer(turn.sessionId, blocks)) === "steered";
+		} catch (error) {
+			log?.(`${turn.agent.id}: _session/steering failed, falling back: ${errorMessage(error)}`);
+			return false;
+		}
 	}
 
 	/** Runs a request outside the conversation (a summary) in a throwaway agent process. */

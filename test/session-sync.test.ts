@@ -12,6 +12,7 @@ import {
 	newSyncState,
 	noteStreamed,
 	partsIn,
+	partsInSerialized,
 	type PromptBuild,
 	type PromptInput,
 	type SyncState,
@@ -191,6 +192,35 @@ test("a new empty user after a failed, delivered request does not replay that re
 	assert.equal(prompt, null, "the delivered request is not sent again");
 	assert.deepEqual([...state.delivered], delivered, "nothing new is recorded");
 	assert.ok(!state.delivered.has(messageKey(empty)));
+});
+
+test("a newer steer dropped after a failed, delivered request does not let a retry replay that request", () => {
+	const state = newSyncState("");
+	const u1 = user("DELETE PROD");
+	const failed = reply("failed", { stopReason: "error" });
+	streamed(state, build(state, [u1]), failed);
+	const steers = new PendingSteers();
+	const steer = user("STEER");
+	steers.hold(OWNER, [steer]);
+	const messages = [u1, failed, steer, reply("failed again", { stopReason: "error" })];
+	const late = build(state, messages, { steers });
+	assert.deepEqual(texts(late).slice(-2), [LATE_STEER_NOTE, "STEER"], "the held steer is sent as a late user block");
+	steers.reject(OWNER, [messageKey(steer)]);
+	steers.reject(OWNER, [messageKey(steer)]);
+	const delivered = [...state.delivered];
+	const retry = buildPromptBlocks({
+		systemPromptMode: "prompt",
+		systemPrompt: "",
+		state,
+		messages,
+		held: steers.recover(OWNER, messages, state),
+		images: false,
+		replyTimestamp: ++clock,
+		steers,
+		owner: OWNER,
+	});
+	assert.equal(retry, null, "the accepted request is not sent again");
+	assert.deepEqual([...state.delivered], delivered);
 });
 
 test("noteStreamed records own replies Pi keeps, and diverged sees a fork that keeps an earlier one", () => {
@@ -474,4 +504,20 @@ test("partsIn never counts a part without blocks as sent", () => {
 	const part = { blocks: [], sent: [], record: () => (recorded = true), omit: () => {}, steer: undefined };
 	assert.deepEqual(partsIn([part], { prompt: [] }), []);
 	assert.equal(recorded, false);
+});
+
+test("partsInSerialized takes linear time when a hook repeats one block many times", () => {
+	const state = newSyncState("");
+	const prompt = build(state, [user("one")]);
+	const block = prompt.blocks[0];
+	const text = JSON.stringify(block);
+	// WHY: the bound is generous so a slow machine does not flake; copying per occurrence took about 10 s here.
+	const repeated = Array.from({ length: 40_000 }, () => ({ block, text }));
+	const started = performance.now();
+	const sent = partsInSerialized(prompt.parts, repeated);
+	const elapsed = performance.now() - started;
+	assert.ok(elapsed < 500, `40,000 repeated references took ${Math.round(elapsed)} ms`);
+	assert.deepEqual(sent, prompt.parts, "every occurrence reads the same, so the part was sent");
+	repeated.push({ block, text: JSON.stringify({ type: "text", text: "changed" }) });
+	assert.deepEqual(partsInSerialized(prompt.parts, repeated), [], "one differing occurrence makes it a rewrite");
 });
