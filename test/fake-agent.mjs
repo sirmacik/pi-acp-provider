@@ -138,11 +138,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** Waits until the test creates FAKE_GATE_DIR/<name>; false after `ms` without it. */
 async function gate(name, ms = 10_000) {
 	const path = `${process.env.FAKE_GATE_DIR}/${name}`;
-	for (let waited = 0; waited < ms; waited += 10) {
+	const deadline = Date.now() + ms;
+	while (Date.now() < deadline) {
 		if (existsSync(path)) return true;
 		await sleep(10);
 	}
-	return false;
+	return existsSync(path);
 }
 
 const MODELS = process.env.FAKE_MODELS;

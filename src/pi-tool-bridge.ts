@@ -22,6 +22,8 @@ export interface PiToolBridgeDeps {
 	log: ((message: string) => void) | undefined;
 }
 
+type ToolEntry = LiveTurn["tools"] extends Map<string, infer Entry> ? Entry : never;
+
 function sameJson(left: unknown, right: unknown): boolean {
 	try {
 		return JSON.stringify(left) === JSON.stringify(right);
@@ -31,9 +33,22 @@ function sameJson(left: unknown, right: unknown): boolean {
 }
 
 /** Whether a reported call names Pi's tool `name`, by a structured identity or its title. */
-function namesTool(entry: LiveTurn["tools"] extends Map<string, infer Entry> ? Entry : never, name: string): boolean {
+function namesTool(entry: ToolEntry, name: string): boolean {
 	if (piToolRef(undefined, entry.title) === name) return true;
 	return entry.identities.some((identity) => typeof identity === "string" && PI_TOOL_NAME.exec(identity)?.[1] === name);
+}
+
+/**
+ * The one row an agent reported for this call under the tool's bare name (`echo`), with no structured identity.
+ * WHY: such a report names no tool in a form `namesTool` knows; it is taken for the call only with equal, non-empty
+ * arguments and when no other row qualifies, since input alone (`{}`, or a row with another title) matches unrelated rows.
+ */
+function plainReport(entries: readonly ToolEntry[], call: McpCall): ToolEntry | undefined {
+	if (Object.keys(call.arguments).length === 0) return undefined;
+	const plain = entries.filter(
+		(entry) => entry.identities.length === 0 && entry.title?.trim() === call.name && sameJson(entry.rawInput, call.arguments),
+	);
+	return plain.length === 1 ? plain[0] : undefined;
 }
 
 export function createPiToolBridge({ lives, claims, isCurrent, syncOf, wiringOf, dispatch, notifyWaiters, log }: PiToolBridgeDeps) {
@@ -220,10 +235,9 @@ export function createPiToolBridge({ lives, claims, isCurrent, syncOf, wiringOf,
 		}
 		// The agent's own report of this call is shown by Pi's tool row instead.
 		// WARN: only a row that names this tool may be claimed; input alone (often `{}`) matches unrelated rows.
-		const naming = [...turn.tools.values()]
-			.reverse()
-			.filter((entry) => !entry.piOwned && !isFinalStatus(entry.state.status) && namesTool(entry, call.name));
-		const report = naming.find((entry) => sameJson(entry.rawInput, call.arguments)) ?? naming[0];
+		const open = [...turn.tools.values()].reverse().filter((entry) => !entry.piOwned && !isFinalStatus(entry.state.status));
+		const naming = open.filter((entry) => namesTool(entry, call.name));
+		const report = naming.find((entry) => sameJson(entry.rawInput, call.arguments)) ?? naming[0] ?? plainReport(open, call);
 		if (report) report.piOwned = true;
 		// A mirrored row Pi is waiting on would block it from running this call, which the agent waits on.
 		for (const entry of turn.tools.values()) {

@@ -20,6 +20,7 @@ import { request as httpRequest, type IncomingMessage } from "node:http";
 import { once } from "node:events";
 import { connect } from "node:net";
 import { createInterface } from "node:readline";
+import { until } from "./helpers.ts";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -142,10 +143,14 @@ for (const [knob, label, call] of [
 	test(`a Pi tool result after the agent ${label} ends the turn with the agent's text`, async () => {
 		const handle = makeProvider([agent({ env: { [knob]: "1" } })]);
 		const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
-		const first = await step(handle, messages);
+		let wentOn = false;
+		const onProviderStreamEvent = (params: unknown): void => {
+			if (JSON.stringify(params).includes("AGENT-WENT-ON")) wentOn = true;
+		};
+		const first = await step(handle, messages, undefined, { onProviderStreamEvent });
 		assert.equal(first.stopReason, "toolUse");
-		// Pi is still running the tool when the agent stops waiting for it.
-		await sleep(300);
+		// Pi is still running the tool when the agent stops waiting for it and goes on.
+		await until(() => wentOn, "the agent to stop waiting for the Pi tool call");
 		messages.push(first, ...(await answerTools(handle, first)));
 		const last = await step(handle, messages);
 		assert.equal(last.stopReason, "stop");
@@ -461,6 +466,34 @@ test("a pending call whose waiting row Pi's handoff of another call ended is sti
 		const results = await answerTools(handle, message);
 		for (const result of results) if (result.role === "toolResult" && result.toolName === "acp_tool") rows.push(JSON.stringify(result.content));
 		messages.push(...results);
+	}
+	assert.fail("the turn did not end");
+});
+
+test("an agent's report of a Pi tool call titled with its bare name and the call's arguments is taken for that call", async () => {
+	const handle = makeProvider([agent({ env: { FAKE_MCP_TITLE: "echo" } })], { nativeTools: () => true });
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const rows: ReturnType<typeof toToolResult>[] = [];
+	for (let index = 0; index < 5; index++) {
+		const message = await step(handle, messages);
+		messages.push(message);
+		if (message.stopReason !== "toolUse") {
+			assert.match(textOf(message), /RESULT<<<echoed hi>>>/);
+			assert.equal(rows.length, 1, "the report was shown once");
+			assert.match(rows[0]?.content[0]?.text ?? "", /Handed to Pi as echo/);
+			assert.equal(rows[0]?.details.handedOff, undefined, "the report is not left as a call still running");
+			return;
+		}
+		for (const block of message.content) {
+			if (block.type !== "toolCall") continue;
+			if (block.name === "acp_tool") {
+				const row = toToolResult(await handle.awaitTool(block.id, undefined, () => {}));
+				rows.push(row);
+				messages.push({ role: "toolResult", toolCallId: block.id, toolName: block.name, content: row.content, isError: false, timestamp: ++clock } as Message);
+			} else {
+				messages.push({ role: "toolResult", toolCallId: block.id, toolName: block.name, content: [{ type: "text", text: "echoed hi" }], isError: false, timestamp: ++clock } as Message);
+			}
+		}
 	}
 	assert.fail("the turn did not end");
 });

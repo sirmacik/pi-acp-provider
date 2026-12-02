@@ -15,6 +15,7 @@ import {
 	type ServerRequestHandler,
 } from "../src/acp-client.ts";
 import { autoApprove, parsePermissionRequest, parseRpcMessage, type AcpSessionUpdate } from "../src/acp.ts";
+import { until } from "./helpers.ts";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -196,14 +197,6 @@ test("a new session that fails after a drain timeout restarts the agent", async 
 	assert.equal(result.kind, "finished");
 });
 
-/** Resolves once `condition` holds, checking every 10 ms; fails after `ms`. */
-async function until(condition: () => boolean, what: string, ms = 5000): Promise<void> {
-	for (let waited = 0; !condition(); waited += 10) {
-		if (waited >= ms) assert.fail(`timed out after ${ms}ms waiting for ${what}`);
-		await sleep(10);
-	}
-}
-
 test("a replacement session that fails after its caller aborted still restarts the agent", async (t) => {
 	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
 	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
@@ -234,8 +227,8 @@ test("a cancel that drains in time breaks the drain-timeout streak", async () =>
 	const first = await cancelSlowPrompt(client, "SLOW IGNORE-CANCEL");
 	const second = await cancelSlowPrompt(client);
 	assert.notEqual(second, first);
-	// The timely drain settles before anything waits on it.
-	await sleep(100);
+	// WHY: a prompt on the drained session waits for the drain to settle, which resets the streak first.
+	assert.equal((await runPrompt(client, "ECHO drained")).result.kind, "finished");
 	assert.equal(await cancelSlowPrompt(client, "SLOW IGNORE-CANCEL"), second);
 	const third = await client.ensureSession();
 	assert.notEqual(third, second, "the second ignored cancel gets a new session");

@@ -21,6 +21,7 @@ import { emptyToolContent, parseSessionUpdate } from "../src/acp.ts";
 import { LiveTurn, createTurnLifecycle } from "../src/live-turn.ts";
 import { PendingSteers } from "../src/session-sync.ts";
 import type { AcpClient } from "../src/acp-client.ts";
+import { until } from "./helpers.ts";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -1275,14 +1276,6 @@ test("a prompt prepared before the agent restarted is not sent into another conv
 	assert.doesNotMatch(messageText(after.message), /ECHO held/);
 });
 
-/** Resolves once `condition` holds, checking every 10 ms; fails after `ms`. */
-async function until(condition: () => boolean, what: string, ms = 5000): Promise<void> {
-	for (let waited = 0; !condition(); waited += 10) {
-		if (waited >= ms) assert.fail(`timed out after ${ms}ms waiting for ${what}`);
-		await new Promise((resolve) => setTimeout(resolve, 10));
-	}
-}
-
 test("a replacement's model is applied after a superseded request's settings change lands", async (t) => {
 	const received = settingsLogPath();
 	const applied = settingsLogPath();
@@ -1319,7 +1312,10 @@ test("a replacement's model is applied after a superseded request's settings cha
 		)
 	).at(-1);
 	assert.equal((await superseded).at(-1)?.type, "error");
-	assert.ok(replacement?.type === "done", `the replacement ends with ${replacement?.type}`);
+	assert.ok(
+		replacement?.type === "done",
+		`the replacement ends with ${replacement?.type}${replacement?.type === "error" ? `: ${replacement.error.errorMessage}` : ""}`,
+	);
 	assert.match(messageText(replacement.message), /\[model=fast /);
 });
 
