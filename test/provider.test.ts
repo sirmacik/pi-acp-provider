@@ -16,7 +16,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import { createAcpProvider, type AcpProviderOptions, type AcpProviderHandle } from "../src/provider.ts";
 import { AGENT_PRESETS, type AcpAgentConfig } from "../src/config.ts";
-import { createAcpToolDefinition, redactSecrets, toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
+import { compactInput, createAcpToolDefinition, redactSecrets, toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
 import { emptyToolContent, parseSessionUpdate } from "../src/acp.ts";
 import { LiveTurn, createTurnLifecycle } from "../src/live-turn.ts";
 import { PendingSteers } from "../src/session-sync.ts";
@@ -1397,14 +1397,64 @@ test("native tools: credentials in an agent tool's input are not saved in the to
 	const first = finals[0];
 	assert.ok(first?.type === "done" && first.reason === "toolUse");
 	const saved = JSON.stringify(first.message);
-	for (const secret of ["sk-live-123", "cookie-321", "theme=dark", "tok-456", "nonce-654", "resp-987", "key-789"]) {
+	for (const secret of ["sk-live-123", "cookie-321", "theme=dark", "tok-456", "nonce-654", "resp-987", "alpha", "pw-135", "key-789"]) {
 		assert.doesNotMatch(saved, new RegExp(secret), `${secret} is saved`);
 	}
 	assert.deepEqual((results[0]?.args as { input: unknown }).input, {
 		command: "curl -H 'Authorization: [redacted]' -H 'Cookie: [redacted]' 'https://api.test/v1?token=[redacted]'",
 		retry: 'curl -H "Authorization: [redacted]" https://api.test/v1',
+		login: 'mysql --password="[redacted]" -h db',
 		env: { API_KEY: "[redacted]", HOME: "/home/me" },
 	});
+	assert.equal((results[0]?.args as { title: unknown }).title, "curl -H 'Authorization: [redacted]' https://api.test/v1");
+});
+
+test("inline tools: a credential in an agent tool's title is not written into the reply", async () => {
+	const handle = makeProvider();
+	const last = await lastEvent(handle, "SECRETINPUT go");
+	assert.ok(last?.type === "done");
+	const text = messageText(last.message);
+	assert.match(text, /Executing \[curl -H 'Authorization: \[redacted\]' https:\/\/api\.test\/v1\]/);
+	assert.doesNotMatch(JSON.stringify(last.message), /sk-live-123/);
+});
+
+test("native tools: a quoted credential is redacted whole, spaces and escaped quotes included", () => {
+	assert.equal(redactSecrets(`login --password="alpha beta" next`), `login --password="[redacted]" next`);
+	assert.equal(redactSecrets(`PASSWORD='a \\' b' x`), `PASSWORD='[redacted]' x`);
+	assert.equal(redactSecrets(`{"api_key": "k 1", "user": "me"}`), `{"api_key": "[redacted]", "user": "me"}`);
+	assert.equal(redactSecrets(`secret="never closed`), `secret="[redacted]"`);
+	assert.equal(redactSecrets(`curl -d authorization="Bearer abc def" x`), `curl -d authorization="[redacted]" x`);
+	assert.equal(redactSecrets(`proxy-authorization='Basic a \\' b' tail`), `proxy-authorization='[redacted]' tail`);
+	assert.equal(redactSecrets(`?authorization=tok&a=1`), `?authorization=[redacted]&a=1`);
+});
+
+test("native tools: redaction takes linear time on long runs of word characters", () => {
+	// WHY: the bound is generous so a slow machine does not flake; the quadratic pattern took seconds on 60,000.
+	for (const run of ["a".repeat(60_000), "0f".repeat(30_000), "a-_b".repeat(15_000)]) {
+		const started = performance.now();
+		redactSecrets(run);
+		compactInput({ content: run });
+		compactInput({ content: run.slice(0, 3_900) });
+		const elapsed = performance.now() - started;
+		assert.ok(elapsed < 1000, `redacting and compacting ${run.length} characters took ${Math.round(elapsed)} ms`);
+	}
+});
+
+test("native tools: an input too large to keep is dropped before any redaction runs", () => {
+	const replace = RegExp.prototype[Symbol.replace];
+	let redactions = 0;
+	RegExp.prototype[Symbol.replace] = function (this: RegExp, ...args: unknown[]) {
+		redactions++;
+		return Reflect.apply(replace, this, args) as string;
+	} as typeof replace;
+	try {
+		assert.equal(compactInput({ command: `curl -H 'Authorization: Bearer sk-1' ${"x".repeat(5_000)}` }), undefined);
+		assert.equal(redactions, 0, "the oversized input was redacted");
+		assert.deepEqual(compactInput({ command: "curl -H 'Authorization: Bearer sk-1'" }), { command: "curl -H 'Authorization: [redacted]'" });
+		assert.ok(redactions > 0);
+	} finally {
+		RegExp.prototype[Symbol.replace] = replace;
+	}
 });
 
 test("native tools: a credential header's whole value is redacted, on its own line or quoted in a command", () => {

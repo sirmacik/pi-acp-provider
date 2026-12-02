@@ -250,12 +250,14 @@ Global keys:
   updates. One ACP turn therefore spans several Pi messages. The row shows the
   ACP kind, title and locations; the result shows diffs (Pi's diff renderer),
   text output with live partial updates, and failures. Expand the row to see
-  the raw input and full output. The input is saved with the tool call in
-  Pi's session file, so values that look like credentials (the whole value of
-  `Authorization`, `Cookie` and API-key headers, bearer tokens,
-  `token=`/`api_key=`-style pairs, secret-named fields such as `GITHUB_TOKEN`)
-  are replaced with `[redacted]` first; inputs over 4000
-  characters are not kept. If the agent calls one of Pi's tools while Pi
+  the raw input and full output. The title and input are saved with the tool
+  call in Pi's session file, so values that look like credentials (the whole
+  value of `Authorization`, `Cookie` and API-key headers, bearer tokens,
+  `token=`/`api_key=`-style pairs including whole quoted values,
+  secret-named fields such as `GITHUB_TOKEN`) are replaced with `[redacted]`
+  first, in the title as in the input; inputs over 4000 characters are not
+  kept, and are dropped before redaction. Tool titles shown inline (with
+  native rows off) are redacted the same way. If the agent calls one of Pi's tools while Pi
   waits on a row, the row ends with the output so far and says the call was
   still running, since Pi must return before it can run the agent's call.
   `acp_tool` hides its own declaration, so no

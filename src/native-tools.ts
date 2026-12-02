@@ -63,21 +63,35 @@ const REDACTED = "[redacted]";
 const SECRET_KEY = /(?:pass(?:word|wd|phrase)|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credentials?|authori[sz]ation|cookie|session[-_]?id)$|^(?:auth|pass)$/i;
 /** Headers whose whole value is a credential. */
 const SECRET_HEADER = String.raw`(?:proxy-)?authorization|(?:set-)?cookie|x-api-key|api-key|x-auth-token`;
+/** A credential's value: a quoted one whole up to its closing quote, escapes included, else one bare token. */
+const SECRET_VALUE = String.raw`(?:(?<quote>["'])(?:\\.|(?!\k<quote>)[^\\\r\n])*\k<quote>?|[^\s"'&;,]+)`;
 /** Credentials written inline: auth headers, and `key=value` or `key: value` pairs with a secret-looking key. */
+// WARN: every pattern must stay linear in the text length: no unanchored repeated prefix before a literal
+// (a `[\w-]*` before the key name made a long hex or base64url run take seconds), so a match starts at
+// a literal and each repetition is followed by something it cannot also match.
 const SECRET_TEXT = [
 	// WHY: a header's value runs to the quote that opened it (shell `-H 'Cookie: a=1; b=2'`), escaped quotes
 	// included, or else to the end of the line, so multi-part values (Digest parameters, cookie lists) go whole.
 	new RegExp(String.raw`((["'])(?:${SECRET_HEADER})\s*:\s*)(?:\\.|(?!\2)[^\\\r\n])*`, "gi"),
 	new RegExp(String.raw`((?<![\w'"-])(?:${SECRET_HEADER})\s*:\s*)(?!\[redacted\])[^\r\n]*`, "gi"),
-	/\b((?:proxy-)?authorization\s*=\s*["']?)[^\s"'&;,]+/gi,
+	new RegExp(String.raw`\b((?:proxy-)?authorization\s*=\s*)${SECRET_VALUE}`, "gi"),
 	/\b(bearer\s+)[A-Za-z0-9._~+/=-]+/gi,
-	/([\w-]*(?:pass(?:word|wd)|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credentials?)\s*[=:]\s*["']?)[^\s"'&;,]+/gi,
+	// WHY: a quoted value goes whole (`password="alpha beta"`).
+	new RegExp(String.raw`((?:pass(?:word|wd)|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credentials?)["']?\s*[=:]\s*)${SECRET_VALUE}`, "gi"),
 	/(\/\/[^/\s:@]+:)[^@\s/]+(?=@)/g,
 ];
 
 /** `text` with inline credentials replaced. */
 export function redactSecrets(text: string): string {
-	return SECRET_TEXT.reduce((redacted, pattern) => redacted.replace(pattern, (_match, kept: string) => `${kept}${REDACTED}`), text);
+	return SECRET_TEXT.reduce(
+		(redacted, pattern) =>
+			redacted.replace(pattern, (...match: unknown[]) => {
+				const groups = match.at(-1);
+				const quote = typeof groups === "object" && groups !== null ? (groups as { quote?: string }).quote : undefined;
+				return `${match[1] as string}${quote ? `${quote}${REDACTED}${quote}` : REDACTED}`;
+			}),
+		text,
+	);
 }
 
 /**
@@ -88,6 +102,9 @@ export function redactSecrets(text: string): string {
 export function compactInput(rawInput: unknown): unknown {
 	if (rawInput === undefined) return undefined;
 	try {
+		// WHY: an input too large to keep is dropped before redaction, so a huge input costs no regex time.
+		const plain = JSON.stringify(rawInput);
+		if (plain === undefined || plain.length > MAX_INPUT_CHARS) return undefined;
 		const json = JSON.stringify(rawInput, (key, value: unknown) => {
 			if (key && SECRET_KEY.test(key) && value !== null && value !== undefined && value !== "") return REDACTED;
 			return typeof value === "string" ? redactSecrets(value) : value;
